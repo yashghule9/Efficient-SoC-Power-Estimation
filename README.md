@@ -18,7 +18,9 @@ the paper's exact feature definition, two independent power-label models (a synt
 one and one grounded in real sky130 cell data), and a working, held-out-evaluated
 implementation of Algorithm 1. Held-out results (sky130-grounded labels, test =
 bitops + muldiv_mix): `core` R^2=0.79, MAPE=3.4%; `muldiv` R^2=0.29, MAPE=5.6%.
-See `data/scope_results/` for the actual run outputs. Next: port this same pipeline
+See `data/scope_results/` for the actual run outputs, or open
+`docs/scope_scorecard.html` directly in a browser for a visual summary (held-out
+R^2/MAPE charts, proxy-selection funnel, the actual selected proxy list). Next: port this same pipeline
 to the paper's real target (Shakti C-class), then PACE.
 
 ## Layout
