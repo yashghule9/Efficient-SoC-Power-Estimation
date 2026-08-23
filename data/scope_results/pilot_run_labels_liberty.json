@@ -3,12 +3,14 @@
   "train_benchmarks": [
     "arith",
     "branchy",
+    "memstride",
     "callheavy",
-    "smoke"
+    "smoke",
+    "divheavy"
   ],
   "test_benchmarks": [
     "bitops",
-    "memstride"
+    "muldiv_mix"
   ],
   "training_order": [
     "core",
@@ -16,44 +18,49 @@
   ],
   "results": {
     "core": {
-      "alpha": 0.0212700559205049,
+      "alpha": 0.020853814759347056,
       "n_proxies": 9,
       "own_proxies": [
-        "core::top.cpu.mem_valid",
         "core::top.cpu.dbg_mem_valid",
         "core::top.cpu.mem_xfer",
         "core::top.cpu.last_mem_valid",
-        "core::top.cpu.decoder_trigger",
         "core::top.cpu.decoder_trigger_q",
         "core::top.cpu.launch_next_insn",
+        "core::top.cpu.dbg_ascii_state[33]",
         "core::top.cpu.count_cycle[0]__temporal",
-        "core::top.cpu.mem_xfer__temporal"
+        "core::top.cpu.last_mem_valid__temporal",
+        "core::top.cpu.decoder_trigger__temporal"
       ],
       "reused_proxies": [],
-      "train_r2": 0.6550016152451464,
-      "train_mape": 4.8662244848092175,
-      "test_r2": 0.5928920961180588,
-      "test_mape": 5.1459309426054505
+      "train_r2": 0.6941961357804093,
+      "train_mape": 4.357544242906075,
+      "test_r2": 0.7934906197596503,
+      "test_mape": 3.3765893670601748
     },
     "muldiv": {
-      "alpha": 0.009364739042473003,
-      "n_proxies": 8,
+      "alpha": 0.0030741719853948817,
+      "n_proxies": 13,
       "own_proxies": [
-        "muldiv::top.cpu.genblk1.pcpi_mul.rs2[31]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs1[0]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs1[1]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs2[16]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.next_rs1[7]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.next_rs2[32]",
+        "muldiv::top.cpu.genblk2.pcpi_div.pcpi_rs1[14]",
         "muldiv::top.cpu.genblk1.pcpi_mul.mul_counter[0]__temporal"
       ],
       "reused_proxies": [
-        "core::top.cpu.mem_valid",
         "core::top.cpu.dbg_mem_valid",
         "core::top.cpu.mem_xfer",
         "core::top.cpu.last_mem_valid",
         "core::top.cpu.count_cycle[0]__temporal",
-        "core::top.cpu.mem_xfer__temporal"
+        "core::top.cpu.last_mem_valid__temporal",
+        "core::top.cpu.decoder_trigger__temporal"
       ],
-      "train_r2": 0.39231143419469916,
-      "train_mape": 9.239568493457051,
-      "test_r2": 0.11153331666250255,
-      "test_mape": 7.794944254990539
+      "train_r2": 0.6295072616579531,
+      "train_mape": 6.032753690352892,
+      "test_r2": 0.28497001830750024,
+      "test_mape": 5.568519225138464
     }
   }
 }
