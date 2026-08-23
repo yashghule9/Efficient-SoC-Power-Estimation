@@ -12,13 +12,14 @@ power data, and `skglm` for the MCP-regularized regression SCOPE itself specifie
 
 ## Status
 
-SCOPE's pilot phase is done: a from-scratch simulation harness, six microbenchmarks,
+SCOPE's pilot phase is done: a from-scratch simulation harness, eight microbenchmarks,
 a real (not artificial) two-block partition of PicoRV32, feature extraction matching
 the paper's exact feature definition, two independent power-label models (a synthetic
 one and one grounded in real sky130 cell data), and a working, held-out-evaluated
-implementation of Algorithm 1. See `data/scope_results/` for the actual run outputs.
-Next: broaden microbenchmark coverage, then port this same pipeline to the paper's
-real target (Shakti C-class), then PACE.
+implementation of Algorithm 1. Held-out results (sky130-grounded labels, test =
+bitops + muldiv_mix): `core` R^2=0.79, MAPE=3.4%; `muldiv` R^2=0.29, MAPE=5.6%.
+See `data/scope_results/` for the actual run outputs. Next: port this same pipeline
+to the paper's real target (Shakti C-class), then PACE.
 
 ## Layout
 
@@ -31,7 +32,7 @@ benchmarks/
                        setup, since PicoRV32 doesn't implement the standard
                        RISC-V privileged spec.
   train/<name>/main.c  hand-written microbenchmarks (arith, branchy, memstride,
-                       callheavy, bitops, smoke)
+                       callheavy, bitops, smoke, divheavy, muldiv_mix)
 config/blocks.json     block partition: core vs muldiv (PicoRV32's pcpi_mul/
                        pcpi_div really are separate sub-modules -- not artificial)
 scripts/
@@ -74,19 +75,19 @@ sudo apt install -y build-essential   # only step that needs sudo
 git submodule update --init --recursive
 
 # 1. simulate every microbenchmark
-for b in arith branchy memstride callheavy bitops smoke; do
+for b in arith branchy memstride callheavy bitops smoke divheavy muldiv_mix; do
     scripts/run_benchmark.sh benchmarks/train/$b 500000
 done
 
 # 2. extract features
-for b in arith branchy memstride callheavy bitops smoke; do
+for b in arith branchy memstride callheavy bitops smoke divheavy muldiv_mix; do
     python3 scripts/extract_features.py --vcd build/$b/trace.vcd \
         --blocks config/blocks.json --out data/features/$b
 done
 
 # 3a. Milestone-A power labels (synthetic, fast, no synthesis needed)
 python3 scripts/generate_power_labels.py \
-    --benchmarks arith branchy memstride callheavy bitops smoke --blocks core muldiv
+    --benchmarks arith branchy memstride callheavy bitops smoke divheavy muldiv_mix --blocks core muldiv
 
 # 3b. Milestone-B power labels (real sky130 cell data)
 scripts/fetch_sky130_liberty.sh
@@ -95,11 +96,14 @@ python3 scripts/generate_power_labels_liberty.py \
     --liberty third_party/sky130_pdk/sky130_fd_sc_hd__tt_025C_1v80.lib \
     --netlist-json build/synth/picorv32_synth.json \
     --verilog-source third_party/picorv32/picorv32.v \
-    --benchmarks arith branchy memstride callheavy bitops smoke
+    --benchmarks arith branchy memstride callheavy bitops smoke divheavy muldiv_mix
 
 # 4. run SCOPE (Algorithm 1), with a real held-out test split
+#    (bitops has little muldiv activity but good core diversity; muldiv_mix
+#    is genuinely muldiv-heavy, so held-out muldiv performance means something)
 python3 scripts/run_scope.py \
-    --benchmarks arith branchy callheavy smoke --test-benchmarks bitops memstride \
+    --benchmarks arith branchy memstride callheavy smoke divheavy \
+    --test-benchmarks bitops muldiv_mix \
     --labels-root data/labels            # or data/labels_liberty
 ```
 
@@ -126,3 +130,11 @@ python3 scripts/run_scope.py \
   undercounts dynamic energy by orders of magnitude. `generate_power_labels_liberty.py`
   documents the fix (a proportional leakage baseline instead of an absolute
   conversion) in its module docstring.
+- **A held-out split can be "correct" and still meaningless.** The first split
+  (test = bitops, memstride) reported muldiv R^2=0.11 -- but those two benchmarks
+  barely exercise muldiv at all, so that number was mostly noise on a near-flat
+  target. Swapping in muldiv_mix (genuinely muldiv-heavy, and using real div/rem,
+  not just the mulh constant-division trick every other benchmark happens to hit)
+  as one of the held-out benchmarks raised it to 0.29 -- a real evaluation, not just
+  a bigger number. Worth checking what a held-out set actually contains, not just
+  that it's disjoint from training.
