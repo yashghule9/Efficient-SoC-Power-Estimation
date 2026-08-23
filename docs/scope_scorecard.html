@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SCOPE Scorecard</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #f2f3ef;
+    --surface: #ffffff;
+    --surface-2: #14171a;
+    --surface-2-text: #d7dbde;
+    --text: #1b1e1f;
+    --text-muted: #5b6469;
+    --text-faint: #898781;
+    --border: #d9dbd4;
+    --border-strong: #c2c5bd;
+    --grid: #e1e0d9;
+    --accent: #b5601f;
+    --accent-soft: #f1e2d2;
+    /* validated categorical pair (dataviz skill validator, light mode): PASS all checks */
+    --series-train: #b5601f;
+    --series-test:  #0e9188;
+    --font-display: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+    --font-body: "Segoe UI", -apple-system, "Inter", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SFMono-Regular", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #14171a; --surface: #1b1f22; --surface-2: #0c0e10; --surface-2-text: #d7dbde;
+      --text: #edf0f0; --text-muted: #9aa4a9; --text-faint: #7b8388;
+      --border: #2b3134; --border-strong: #3a4145; --grid: #2c2c2a;
+      --accent: #e08a45; --accent-soft: #3a2c1c;
+      /* validated categorical pair, dark mode: PASS all checks */
+      --series-train: #c46f2e; --series-test: #1c9488;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #14171a; --surface: #1b1f22; --surface-2: #0c0e10; --surface-2-text: #d7dbde;
+    --text: #edf0f0; --text-muted: #9aa4a9; --text-faint: #7b8388;
+    --border: #2b3134; --border-strong: #3a4145; --grid: #2c2c2a;
+    --accent: #e08a45; --accent-soft: #3a2c1c;
+    --series-train: #c46f2e; --series-test: #1c9488;
+  }
+
+  html, body { margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: var(--font-body); line-height: 1.6; font-size: 16px; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+  .page { max-width: 900px; margin: 0 auto; padding: 3.5rem 1.5rem 6rem; display: flex; flex-direction: column; gap: 2.75rem; }
+
+  header.hero { display: flex; flex-direction: column; gap: 0.9rem; padding-bottom: 1.8rem; border-bottom: 1px solid var(--border); }
+  .kicker { font-family: var(--font-mono); font-size: 0.78rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent); display: flex; align-items: center; gap: 0.5rem; }
+  .kicker::before { content: ""; width: 7px; height: 7px; background: var(--accent); display: inline-block; border-radius: 1px; }
+  h1 { font-family: var(--font-display); font-weight: 700; font-size: clamp(1.9rem, 4vw, 2.5rem); letter-spacing: -0.01em; margin: 0; text-wrap: balance; }
+  .dek { color: var(--text-muted); font-size: 1.02rem; max-width: 62ch; }
+
+  .hero-row { display: flex; flex-wrap: wrap; gap: 0.9rem; margin-top: 0.3rem; }
+  .hero-figure { display: flex; flex-direction: column; gap: 0.15rem; }
+  .hero-figure .v { font-family: var(--font-body); font-size: 2.6rem; font-weight: 700; color: var(--text); line-height: 1; }
+  .hero-figure .v small { font-size: 1.1rem; color: var(--text-faint); font-weight: 600; }
+  .hero-figure .l { font-size: 0.8rem; color: var(--text-muted); }
+  .hero-figure { padding-right: 1.6rem; border-right: 1px solid var(--border); }
+  .hero-figure:last-child { border-right: none; }
+
+  section { display: flex; flex-direction: column; gap: 1rem; }
+  h2 { font-family: var(--font-display); font-size: 1.22rem; font-weight: 600; margin: 0; text-wrap: balance; }
+  .lede { color: var(--text-muted); font-size: 0.92rem; max-width: 68ch; }
+
+  .card { border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 1.3rem 1.4rem 1.1rem; }
+
+  /* ---- legend ---- */
+  .legend { display: flex; gap: 1.2rem; align-items: center; font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.4rem; flex-wrap: wrap; }
+  .legend-item { display: flex; align-items: center; gap: 0.4rem; }
+  .legend-key { width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+
+  /* ---- chart panels ---- */
+  .panels { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2rem; }
+  @media (max-width: 620px) { .panels { grid-template-columns: 1fr; } }
+  .panel-title { font-family: var(--font-mono); font-size: 0.74rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-faint); margin-bottom: 0.3rem; text-align: center; }
+  svg.chart { width: 100%; height: auto; overflow: visible; }
+  .bar { cursor: pointer; }
+  .bar:hover, .bar.hovered { filter: brightness(1.08); }
+  .bar-label { font-family: var(--font-mono); font-size: 10.5px; fill: var(--text); font-variant-numeric: tabular-nums; }
+  .axis-label { font-family: var(--font-mono); font-size: 10.5px; fill: var(--text-faint); }
+  .grid-line { stroke: var(--grid); stroke-width: 1; }
+  .baseline { stroke: var(--border-strong); stroke-width: 1; }
+
+  /* ---- tooltip ---- */
+  .viz-tooltip {
+    position: fixed; pointer-events: none; z-index: 50;
+    background: var(--surface-2); color: var(--surface-2-text);
+    border-radius: 7px; padding: 0.5rem 0.65rem; font-family: var(--font-mono); font-size: 0.76rem;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.22); opacity: 0; transform: translateY(3px);
+    transition: opacity 0.1s ease, transform 0.1s ease; max-width: 220px;
+  }
+  .viz-tooltip.show { opacity: 1; transform: translateY(0); }
+  .viz-tooltip .tt-value { font-weight: 700; font-size: 0.92rem; }
+  .viz-tooltip .tt-label { color: #9aa4a9; margin-top: 0.1rem; }
+
+  /* ---- table view toggle ---- */
+  details.table-toggle { font-size: 0.82rem; }
+  details.table-toggle > summary { cursor: pointer; color: var(--text-muted); font-family: var(--font-mono); font-size: 0.76rem; list-style: none; display: inline-flex; align-items: center; gap: 0.35rem; }
+  details.table-toggle > summary::-webkit-details-marker { display: none; }
+  details.table-toggle > summary::before { content: "▸"; font-size: 0.7rem; }
+  details.table-toggle[open] > summary::before { content: "▾"; }
+  .table-wrap { overflow-x: auto; margin-top: 0.6rem; border: 1px solid var(--border); border-radius: 8px; }
+  table { border-collapse: collapse; width: 100%; min-width: 480px; background: var(--surface); }
+  th, td { text-align: left; padding: 0.5rem 0.7rem; font-size: 0.82rem; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+  thead th { font-family: var(--font-mono); font-size: 0.68rem; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-muted); background: var(--bg); font-variant-numeric: normal; }
+  tbody tr:last-child td { border-bottom: none; }
+  td.mono { font-family: var(--font-mono); }
+
+  /* ---- funnel cards ---- */
+  .funnels { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2rem; }
+  @media (max-width: 620px) { .funnels { grid-template-columns: 1fr; } }
+  .funnel-card { border: 1px solid var(--border); background: var(--surface); border-radius: 10px; padding: 1.2rem 1.3rem; display: flex; flex-direction: column; gap: 0.9rem; }
+  .funnel-name { font-family: var(--font-display); font-weight: 600; font-size: 1rem; }
+  .funnel-steps { display: flex; align-items: center; gap: 0.9rem; }
+  .funnel-step { display: flex; flex-direction: column; gap: 0.1rem; }
+  .funnel-step .v { font-size: 1.7rem; font-weight: 700; color: var(--text-faint); line-height: 1; }
+  .funnel-step.selected .v { color: var(--accent); }
+  .funnel-step .l { font-size: 0.74rem; color: var(--text-muted); }
+  .funnel-arrow { color: var(--text-faint); font-size: 1.3rem; }
+  .funnel-pct { font-family: var(--font-mono); font-size: 0.76rem; color: var(--text-muted); }
+  .composition { display: flex; height: 10px; border-radius: 5px; overflow: hidden; gap: 2px; }
+  .composition .seg-own { background: var(--accent); flex-shrink: 0; }
+  .composition .seg-reused { background: var(--series-test); flex-shrink: 0; }
+  .comp-legend { display: flex; gap: 1rem; font-size: 0.76rem; color: var(--text-muted); }
+  .comp-legend .legend-key { width: 9px; height: 9px; border-radius: 2px; }
+
+  footer { border-top: 1px solid var(--border); padding-top: 1.4rem; color: var(--text-muted); font-size: 0.82rem; font-family: var(--font-mono); }
+</style>
+</head>
+<body>
+
+<div class="page">
+
+  <header class="hero">
+    <div class="kicker">ML&#8209;Power reproduction &middot; SCOPE pilot</div>
+    <h1>SCOPE Scorecard</h1>
+    <p class="dek">Held-out results for proxy selection and power-model training on the PicoRV32 pilot &mdash; 8 microbenchmarks, 2 independent power models, real train/test evaluation.</p>
+    <div class="hero-row">
+      <div class="hero-figure"><span class="v">0.79</span><span class="l">core held-out R&sup2;<br>(real sky130 power data)</span></div>
+      <div class="hero-figure"><span class="v">9<small> / 8,148</small></span><span class="l">proxies selected for core<br>out of candidate signal bits</span></div>
+      <div class="hero-figure"><span class="v">3.4%</span><span class="l">core held-out MAPE<br>(real sky130 power data)</span></div>
+    </div>
+  </header>
+
+  <section>
+    <h2>Does it generalize? &mdash; R&sup2; on held-out benchmarks</h2>
+    <p class="lede">Trained on 6 microbenchmarks, evaluated on 2 held out entirely (<code>bitops</code>, <code>muldiv_mix</code>). Two independent power models &mdash; a synthetic one and one grounded in real sky130 cell data &mdash; both evaluated the same way.</p>
+    <div class="card">
+      <div class="legend">
+        <span class="legend-item"><span class="legend-key" style="background:var(--series-train)"></span>Train</span>
+        <span class="legend-item"><span class="legend-key" style="background:var(--series-test)"></span>Held-out test</span>
+      </div>
+      <div class="panels">
+        <div>
+          <div class="panel-title">Synthetic power model</div>
+          <svg class="chart" id="chart-r2-synth" viewBox="0 0 320 220"></svg>
+        </div>
+        <div>
+          <div class="panel-title">Sky130-grounded power model</div>
+          <svg class="chart" id="chart-r2-real" viewBox="0 0 320 220"></svg>
+        </div>
+      </div>
+      <details class="table-toggle">
+        <summary>View as table</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Block</th><th>Power model</th><th>Train R&sup2;</th><th>Held-out R&sup2;</th></tr></thead>
+            <tbody id="table-r2"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section>
+    <h2>How accurate? &mdash; MAPE on held-out benchmarks</h2>
+    <p class="lede">Mean absolute percentage error &mdash; lower is better. Note <code>muldiv</code>'s error stays low even where its R&sup2; is modest: its absolute predictions are close even when it doesn't explain all the variance.</p>
+    <div class="card">
+      <div class="legend">
+        <span class="legend-item"><span class="legend-key" style="background:var(--series-train)"></span>Train</span>
+        <span class="legend-item"><span class="legend-key" style="background:var(--series-test)"></span>Held-out test</span>
+      </div>
+      <div class="panels">
+        <div>
+          <div class="panel-title">Synthetic power model</div>
+          <svg class="chart" id="chart-mape-synth" viewBox="0 0 320 220"></svg>
+        </div>
+        <div>
+          <div class="panel-title">Sky130-grounded power model</div>
+          <svg class="chart" id="chart-mape-real" viewBox="0 0 320 220"></svg>
+        </div>
+      </div>
+      <details class="table-toggle">
+        <summary>View as table</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Block</th><th>Power model</th><th>Train MAPE</th><th>Held-out MAPE</th></tr></thead>
+            <tbody id="table-mape"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section>
+    <h2>How few signals does it actually need?</h2>
+    <p class="lede">Out of every candidate feature (each signal bit's transition, plus its "toggled last cycle too" temporal feature) SCOPE's MCP regression keeps only the handful that predict power well &mdash; sky130-grounded run shown.</p>
+    <div class="funnels">
+      <div class="funnel-card">
+        <div class="funnel-name">core</div>
+        <div class="funnel-steps">
+          <div class="funnel-step"><span class="v">8,148</span><span class="l">candidate features</span></div>
+          <span class="funnel-arrow">&rarr;</span>
+          <div class="funnel-step selected"><span class="v">9</span><span class="l">selected proxies</span></div>
+        </div>
+        <span class="funnel-pct">0.11% of candidates &mdash; all newly selected, none reused</span>
+      </div>
+      <div class="funnel-card">
+        <div class="funnel-name">muldiv</div>
+        <div class="funnel-steps">
+          <div class="funnel-step"><span class="v">2,446</span><span class="l">candidate features</span></div>
+          <span class="funnel-arrow">&rarr;</span>
+          <div class="funnel-step selected"><span class="v">13</span><span class="l">selected proxies</span></div>
+        </div>
+        <span class="funnel-pct">0.53% of candidates</span>
+        <div class="composition">
+          <div class="seg-own" style="width:53.8%"></div>
+          <div class="seg-reused" style="width:46.2%"></div>
+        </div>
+        <div class="comp-legend">
+          <span class="legend-item"><span class="legend-key" style="background:var(--accent)"></span>7 own signals</span>
+          <span class="legend-item"><span class="legend-key" style="background:var(--series-test)"></span>6 reused from core</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>What actually got picked</h2>
+    <p class="lede">The sky130-grounded run's selected proxies, by block. <code>core</code>'s picks are memory-handshake and instruction-decode signals; <code>muldiv</code>'s own picks include <code>mul_counter[0]</code> &mdash; the multiply unit's own busy-counter.</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Block</th><th>Signal</th><th>Source</th></tr></thead>
+        <tbody id="table-proxies"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>ml-power reproduction &middot; scope pilot &middot; data/scope_results/pilot_run_labels{,_liberty}.json</footer>
+
+</div>
+
+<div class="viz-tooltip" id="tooltip" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var DATA = {
+    r2: {
+      synth: { core: { train: 0.6821, test: 0.7780 }, muldiv: { train: 0.5579, test: 0.0871 } },
+      real:  { core: { train: 0.6942, test: 0.7935 }, muldiv: { train: 0.6295, test: 0.2850 } }
+    },
+    mape: {
+      synth: { core: { train: 5.64, test: 4.46 }, muldiv: { train: 10.63, test: 9.48 } },
+      real:  { core: { train: 4.36, test: 3.38 }, muldiv: { train: 6.03, test: 5.57 } }
+    }
+  };
+
+  var proxies = [
+    { block: "core", signal: "top.cpu.dbg_mem_valid", source: "own" },
+    { block: "core", signal: "top.cpu.mem_xfer", source: "own" },
+    { block: "core", signal: "top.cpu.last_mem_valid", source: "own" },
+    { block: "core", signal: "top.cpu.decoder_trigger_q", source: "own" },
+    { block: "core", signal: "top.cpu.launch_next_insn", source: "own" },
+    { block: "core", signal: "top.cpu.dbg_ascii_state[33]", source: "own" },
+    { block: "core", signal: "top.cpu.count_cycle[0] (temporal)", source: "own" },
+    { block: "core", signal: "top.cpu.last_mem_valid (temporal)", source: "own" },
+    { block: "core", signal: "top.cpu.decoder_trigger (temporal)", source: "own" },
+    { block: "muldiv", signal: "genblk1.pcpi_mul.rs1[0]", source: "own" },
+    { block: "muldiv", signal: "genblk1.pcpi_mul.rs1[1]", source: "own" },
+    { block: "muldiv", signal: "genblk1.pcpi_mul.rs2[16]", source: "own" },
+    { block: "muldiv", signal: "genblk1.pcpi_mul.next_rs1[7]", source: "own" },
+    { block: "muldiv", signal: "genblk1.pcpi_mul.next_rs2[32]", source: "own" },
+    { block: "muldiv", signal: "genblk2.pcpi_div.pcpi_rs1[14]", source: "own" },
+    { block: "muldiv", signal: "genblk1.pcpi_mul.mul_counter[0] (temporal)", source: "own" },
+    { block: "muldiv", signal: "core::top.cpu.dbg_mem_valid", source: "reused from core" },
+    { block: "muldiv", signal: "core::top.cpu.mem_xfer", source: "reused from core" },
+    { block: "muldiv", signal: "core::top.cpu.last_mem_valid", source: "reused from core" },
+    { block: "muldiv", signal: "core::top.cpu.count_cycle[0] (temporal)", source: "reused from core" },
+    { block: "muldiv", signal: "core::top.cpu.last_mem_valid (temporal)", source: "reused from core" },
+    { block: "muldiv", signal: "core::top.cpu.decoder_trigger (temporal)", source: "reused from core" }
+  ];
+
+  var svgNS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs) {
+    var e = document.createElementNS(svgNS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    return e;
+  }
+
+  var tooltip = document.getElementById("tooltip");
+  function showTooltip(evt, valueText, labelText) {
+    var vEl = document.createElement("div");
+    vEl.className = "tt-value";
+    vEl.textContent = valueText;
+    var lEl = document.createElement("div");
+    lEl.className = "tt-label";
+    lEl.textContent = labelText;
+    tooltip.textContent = "";
+    tooltip.appendChild(vEl);
+    tooltip.appendChild(lEl);
+    tooltip.classList.add("show");
+    moveTooltip(evt);
+  }
+  function moveTooltip(evt) {
+    var x = evt.clientX + 14, y = evt.clientY + 14;
+    var vw = window.innerWidth, vh = window.innerHeight;
+    if (x + 200 > vw) x = evt.clientX - 214;
+    if (y + 60 > vh) y = evt.clientY - 74;
+    tooltip.style.left = x + "px";
+    tooltip.style.top = y + "px";
+  }
+  function hideTooltip() { tooltip.classList.remove("show"); }
+
+  // Renders a 2-group x 2-series grouped bar chart into an <svg viewBox="0 0 320 220">.
+  function renderGroupedBars(svgId, groups, opts) {
+    var svg = document.getElementById(svgId);
+    var W = 320, H = 220;
+    var padTop = 26, padBottom = 34, padLeft = 8, padRight = 8;
+    var plotW = W - padLeft - padRight, plotH = H - padTop - padBottom;
+    var maxVal = opts.maxVal, ticks = opts.ticks, fmt = opts.fmt, unit = opts.unit || "";
+
+    function yFor(v) { return padTop + plotH - (v / maxVal) * plotH; }
+
+    // gridlines + axis labels
+    ticks.forEach(function (t) {
+      var y = yFor(t);
+      svg.appendChild(el("line", { x1: padLeft, x2: W - padRight, y1: y, y2: y, class: "grid-line" }));
+      var lbl = el("text", { x: padLeft, y: y - 4, class: "axis-label" });
+      lbl.textContent = fmt(t);
+      svg.appendChild(lbl);
+    });
+    svg.appendChild(el("line", { x1: padLeft, x2: W - padRight, y1: yFor(0), y2: yFor(0), class: "baseline" }));
+
+    var groupW = plotW / groups.length;
+    var barW = 26, barGap = 4;
+
+    groups.forEach(function (g, gi) {
+      var groupCenter = padLeft + groupW * (gi + 0.5);
+      var series = [{ key: "train", color: "var(--series-train)" }, { key: "test", color: "var(--series-test)" }];
+      var totalW = series.length * barW + (series.length - 1) * barGap;
+      var startX = groupCenter - totalW / 2;
+
+      series.forEach(function (s, si) {
+        var val = g.values[s.key];
+        var x = startX + si * (barW + barGap);
+        var yTop = yFor(val);
+        var h = yFor(0) - yTop;
+        var r = 4;
+
+        var path = "M" + x + "," + yFor(0) +
+          " L" + x + "," + (yTop + r) +
+          " Q" + x + "," + yTop + " " + (x + r) + "," + yTop +
+          " L" + (x + barW - r) + "," + yTop +
+          " Q" + (x + barW) + "," + yTop + " " + (x + barW) + "," + (yTop + r) +
+          " L" + (x + barW) + "," + yFor(0) + " Z";
+        if (h < r) {
+          path = "M" + x + "," + yFor(0) + " L" + x + "," + yTop + " L" + (x + barW) + "," + yTop + " L" + (x + barW) + "," + yFor(0) + " Z";
+        }
+
+        var bar = el("path", { d: path, class: "bar" });
+        bar.style.fill = s.color;
+        svg.appendChild(bar);
+
+        var label = el("text", {
+          x: x + barW / 2, y: yTop - 6, class: "bar-label", "text-anchor": "middle"
+        });
+        label.textContent = fmt(val);
+        svg.appendChild(label);
+
+        var hitArea = el("rect", {
+          x: x - 2, y: padTop, width: barW + 4, height: plotH, fill: "transparent", class: "bar"
+        });
+        (function (valueText, labelText) {
+          hitArea.addEventListener("pointerenter", function (evt) { bar.classList.add("hovered"); showTooltip(evt, valueText, labelText); });
+          hitArea.addEventListener("pointermove", moveTooltip);
+          hitArea.addEventListener("pointerleave", function () { bar.classList.remove("hovered"); hideTooltip(); });
+        })(fmt(val) + unit, g.name + " — " + (s.key === "train" ? "Train" : "Held-out test"));
+        svg.appendChild(hitArea);
+      });
+
+      var gLabel = el("text", { x: groupCenter, y: H - padBottom + 18, class: "axis-label", "text-anchor": "middle" });
+      gLabel.textContent = g.name;
+      svg.appendChild(gLabel);
+    });
+  }
+
+  function fmtR2(v) { return v.toFixed(2); }
+  function fmtPct(v) { return v.toFixed(1) + "%"; }
+
+  renderGroupedBars("chart-r2-synth", [
+    { name: "core", values: DATA.r2.synth.core },
+    { name: "muldiv", values: DATA.r2.synth.muldiv }
+  ], { maxVal: 1.0, ticks: [0, 0.25, 0.5, 0.75, 1.0], fmt: fmtR2 });
+
+  renderGroupedBars("chart-r2-real", [
+    { name: "core", values: DATA.r2.real.core },
+    { name: "muldiv", values: DATA.r2.real.muldiv }
+  ], { maxVal: 1.0, ticks: [0, 0.25, 0.5, 0.75, 1.0], fmt: fmtR2 });
+
+  renderGroupedBars("chart-mape-synth", [
+    { name: "core", values: DATA.mape.synth.core },
+    { name: "muldiv", values: DATA.mape.synth.muldiv }
+  ], { maxVal: 12, ticks: [0, 4, 8, 12], fmt: function (v) { return v.toFixed(1); }, unit: "%" });
+
+  renderGroupedBars("chart-mape-real", [
+    { name: "core", values: DATA.mape.real.core },
+    { name: "muldiv", values: DATA.mape.real.muldiv }
+  ], { maxVal: 12, ticks: [0, 4, 8, 12], fmt: function (v) { return v.toFixed(1); }, unit: "%" });
+
+  // ---- table views ----
+  function addRow(tbody, cells) {
+    var tr = document.createElement("tr");
+    cells.forEach(function (c) {
+      var td = document.createElement("td");
+      td.className = "mono";
+      td.textContent = c;
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+
+  var r2Body = document.getElementById("table-r2");
+  addRow(r2Body, ["core", "synthetic", fmtR2(DATA.r2.synth.core.train), fmtR2(DATA.r2.synth.core.test)]);
+  addRow(r2Body, ["muldiv", "synthetic", fmtR2(DATA.r2.synth.muldiv.train), fmtR2(DATA.r2.synth.muldiv.test)]);
+  addRow(r2Body, ["core", "sky130-real", fmtR2(DATA.r2.real.core.train), fmtR2(DATA.r2.real.core.test)]);
+  addRow(r2Body, ["muldiv", "sky130-real", fmtR2(DATA.r2.real.muldiv.train), fmtR2(DATA.r2.real.muldiv.test)]);
+
+  var mapeBody = document.getElementById("table-mape");
+  addRow(mapeBody, ["core", "synthetic", fmtPct(DATA.mape.synth.core.train), fmtPct(DATA.mape.synth.core.test)]);
+  addRow(mapeBody, ["muldiv", "synthetic", fmtPct(DATA.mape.synth.muldiv.train), fmtPct(DATA.mape.synth.muldiv.test)]);
+  addRow(mapeBody, ["core", "sky130-real", fmtPct(DATA.mape.real.core.train), fmtPct(DATA.mape.real.core.test)]);
+  addRow(mapeBody, ["muldiv", "sky130-real", fmtPct(DATA.mape.real.muldiv.train), fmtPct(DATA.mape.real.muldiv.test)]);
+
+  var proxyBody = document.getElementById("table-proxies");
+  proxies.forEach(function (p) { addRow(proxyBody, [p.block, p.signal, p.source]); });
+})();
+</script>
+</body>
+</html>
