@@ -1,0 +1,41 @@
+# --- build artifacts (RTL/firmware toolchains) ---
+*.o
+*.elf
+*.hex
+*.vvp
+*.map
+firmware/*.o
+firmware/firmware.elf
+firmware/firmware.hex
+firmware/firmware.map
+
+# --- simulation traces (regenerable, large) ---
+*.vcd
+*.fst
+*.fst.hier
+*.trace
+sim_build/
+obj_dir/
+
+# --- generated dataset artifacts (regenerable from sim/) ---
+data/sim/
+data/features/
+data/labels/
+data/labels_liberty/
+
+# --- vendored external PDK data (regenerable via scripts/fetch_sky130_liberty.sh) ---
+third_party/sky130_pdk/
+
+# --- build/synthesis outputs (regenerable) ---
+build/
+
+# --- python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# --- editor / OS ---
+.vscode/
+.DS_Store
+Thumbs.db

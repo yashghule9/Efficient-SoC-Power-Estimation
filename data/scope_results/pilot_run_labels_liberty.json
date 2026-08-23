@@ -1,0 +1,59 @@
+{
+  "labels_root": "data/labels_liberty",
+  "train_benchmarks": [
+    "arith",
+    "branchy",
+    "callheavy",
+    "smoke"
+  ],
+  "test_benchmarks": [
+    "bitops",
+    "memstride"
+  ],
+  "training_order": [
+    "core",
+    "muldiv"
+  ],
+  "results": {
+    "core": {
+      "alpha": 0.0212700559205049,
+      "n_proxies": 9,
+      "own_proxies": [
+        "core::top.cpu.mem_valid",
+        "core::top.cpu.dbg_mem_valid",
+        "core::top.cpu.mem_xfer",
+        "core::top.cpu.last_mem_valid",
+        "core::top.cpu.decoder_trigger",
+        "core::top.cpu.decoder_trigger_q",
+        "core::top.cpu.launch_next_insn",
+        "core::top.cpu.count_cycle[0]__temporal",
+        "core::top.cpu.mem_xfer__temporal"
+      ],
+      "reused_proxies": [],
+      "train_r2": 0.6550016152451464,
+      "train_mape": 4.8662244848092175,
+      "test_r2": 0.5928920961180588,
+      "test_mape": 5.1459309426054505
+    },
+    "muldiv": {
+      "alpha": 0.009364739042473003,
+      "n_proxies": 8,
+      "own_proxies": [
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs2[31]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.mul_counter[0]__temporal"
+      ],
+      "reused_proxies": [
+        "core::top.cpu.mem_valid",
+        "core::top.cpu.dbg_mem_valid",
+        "core::top.cpu.mem_xfer",
+        "core::top.cpu.last_mem_valid",
+        "core::top.cpu.count_cycle[0]__temporal",
+        "core::top.cpu.mem_xfer__temporal"
+      ],
+      "train_r2": 0.39231143419469916,
+      "train_mape": 9.239568493457051,
+      "test_r2": 0.11153331666250255,
+      "test_mape": 7.794944254990539
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "_comment": "Block partition for the PicoRV32 pilot. Scopes are VCD/FST hierarchy paths rooted at the top testbench module (see rtl/sim/top.v). This is a real structural split of the DUT, not an artificial wrapper: PicoRV32 instantiates its multiply/divide co-processors (picorv32_pcpi_mul, picorv32_pcpi_div) as separate sub-modules, gated behind generate blocks since they're only present when ENABLE_MUL/ENABLE_DIV are set.",
+
+  "design": "picorv32-pilot",
+  "top_scope": "top",
+
+  "blocks": {
+    "core": {
+      "description": "PicoRV32 control/decode/ALU/regfile/load-store logic -- everything in the cpu instance except the muldiv co-processors.",
+      "include_scopes": ["top.cpu"],
+      "exclude_scopes": ["top.cpu.genblk1.pcpi_mul", "top.cpu.genblk2.pcpi_div"]
+    },
+    "muldiv": {
+      "description": "PCPI multiply (picorv32_pcpi_mul) and divide (picorv32_pcpi_div) co-processors. Expected to correlate strongly with specific core signals (e.g. decoded opcode/funct bits) during MUL/DIV instruction execution -- a real test of SCOPE's cross-block proxy sharing.",
+      "include_scopes": ["top.cpu.genblk1.pcpi_mul", "top.cpu.genblk2.pcpi_div"]
+    }
+  },
+
+  "excluded_scopes": {
+    "top.mem": "sim_memory.v is a testbench-only behavioral memory model, not part of the DUT -- never a feature source.",
+    "top": "top-level testbench signals (clk, resetn, cycle counters) are simulation control, not DUT state."
+  }
+}

@@ -1,0 +1,20 @@
+# Yosys synthesis of PicoRV32 against the real, open sky130_fd_sc_hd
+# standard cell library -- Milestone B's physically-grounded power model
+# depends on this netlist + the liberty file it's mapped against.
+#
+# Run from the repo root (paths below are repo-relative):
+#   scripts/fetch_sky130_liberty.sh   # one-time, fetches the liberty file
+#   yosys -s scripts/synth_picorv32_sky130.ys
+#
+# Deliberately NOT flattened: picorv32_pcpi_mul/picorv32_pcpi_div stay as
+# distinct sub-module instances, which is exactly our "muldiv" block --
+# see lib_power_model.cell_histogram_from_json, which relies on this.
+
+read_verilog -sv third_party/picorv32/picorv32.v
+chparam -set ENABLE_MUL 1 -set ENABLE_DIV 1 -set ENABLE_FAST_MUL 0 -set ENABLE_IRQ 0 picorv32
+hierarchy -top picorv32
+synth -top picorv32
+dfflibmap -liberty third_party/sky130_pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
+abc -liberty third_party/sky130_pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
+write_json build/synth/picorv32_synth.json
+stat -liberty third_party/sky130_pdk/sky130_fd_sc_hd__tt_025C_1v80.lib
