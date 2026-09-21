@@ -22,6 +22,10 @@ data/sim/
 data/features/
 data/labels/
 data/labels_liberty/
+data/pace/
+
+# --- trained model weights (regenerable via scripts/train_pace.py; results.json is kept) ---
+data/pace_results/*/model.pt
 
 # --- vendored external PDK data (regenerable via scripts/fetch_sky130_liberty.sh) ---
 third_party/sky130_pdk/

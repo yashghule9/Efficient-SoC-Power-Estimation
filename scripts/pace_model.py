@@ -19,10 +19,12 @@ import torch.nn as nn
 
 
 class Encoder(nn.Module):
-    def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int, num_layers: int, pad_id: int):
+    def __init__(self, vocab_size: int, embed_dim: int, hidden_dim: int, num_layers: int, pad_id: int,
+                 dropout: float = 0.0):
         super().__init__()
         self.embedding = nn.Embedding(vocab_size, embed_dim, padding_idx=pad_id)
-        self.lstm = nn.LSTM(embed_dim, hidden_dim, num_layers, batch_first=True)
+        self.lstm = nn.LSTM(embed_dim, hidden_dim, num_layers, batch_first=True,
+                             dropout=dropout if num_layers > 1 else 0.0)
 
     def forward(self, token_ids: torch.Tensor, lengths: torch.Tensor):
         # token_ids: (batch, seq_len)
@@ -35,16 +37,18 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, output_dim: int, hidden_dim: int, num_layers: int):
+    def __init__(self, output_dim: int, hidden_dim: int, num_layers: int, dropout: float = 0.0):
         super().__init__()
         self.output_dim = output_dim
-        self.lstm = nn.LSTM(output_dim, hidden_dim, num_layers, batch_first=True)
+        self.lstm = nn.LSTM(output_dim, hidden_dim, num_layers, batch_first=True,
+                             dropout=dropout if num_layers > 1 else 0.0)
+        self.drop = nn.Dropout(dropout)
         self.fc = nn.Linear(hidden_dim, output_dim)
 
     def forward(self, prev_step: torch.Tensor, h: torch.Tensor, c: torch.Tensor):
         # prev_step: (batch, 1, output_dim) -- previous cycle's (proxies, stop) vector
         out, (h, c) = self.lstm(prev_step, (h, c))
-        logits = self.fc(out)  # (batch, 1, output_dim), pre-sigmoid
+        logits = self.fc(self.drop(out))  # (batch, 1, output_dim), pre-sigmoid
         return logits, h, c
 
 
@@ -52,11 +56,11 @@ class PACESeq2Seq(nn.Module):
     """output_dim = M (this block's power proxies) + 1 (STOP bit)."""
 
     def __init__(self, vocab_size: int, output_dim: int, embed_dim: int, hidden_dim: int,
-                 num_layers: int, pad_id: int):
+                 num_layers: int, pad_id: int, dropout: float = 0.0):
         super().__init__()
         self.output_dim = output_dim
-        self.encoder = Encoder(vocab_size, embed_dim, hidden_dim, num_layers, pad_id)
-        self.decoder = Decoder(output_dim, hidden_dim, num_layers)
+        self.encoder = Encoder(vocab_size, embed_dim, hidden_dim, num_layers, pad_id, dropout=dropout)
+        self.decoder = Decoder(output_dim, hidden_dim, num_layers, dropout=dropout)
 
     def forward(self, token_ids, lengths, target=None, max_len: int = 200,
                 teacher_forcing: float = 0.5):

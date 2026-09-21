@@ -1,0 +1,20 @@
+{
+  "block": "muldiv",
+  "target_bases": [
+    "top.cpu.genblk1.pcpi_mul.mul_counter[0]",
+    "top.cpu.genblk1.pcpi_mul.next_rs1[7]",
+    "top.cpu.genblk1.pcpi_mul.next_rs2[32]",
+    "top.cpu.genblk1.pcpi_mul.rs1[0]",
+    "top.cpu.genblk1.pcpi_mul.rs1[1]",
+    "top.cpu.genblk1.pcpi_mul.rs2[16]",
+    "top.cpu.genblk2.pcpi_div.pcpi_rs1[14]"
+  ],
+  "n_train": 2342,
+  "n_val": 413,
+  "n_test": 632,
+  "best_val_loss": 0.48820228760059065,
+  "train_length_mape": 24.246471167397253,
+  "train_activity_accuracy": 0.9268348620703388,
+  "test_length_mape": 38.95347061816021,
+  "test_activity_accuracy": 0.9351131286928952
+}
