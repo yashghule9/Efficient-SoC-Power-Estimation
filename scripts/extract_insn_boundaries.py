@@ -1,16 +1,31 @@
 #!/usr/bin/env python3
-"""Extract instruction-fetch cycle boundaries from an RTL trace -- the
+"""Extract instruction-issue cycle boundaries from an RTL trace -- the
 piece that lets PACE's transaction windows (Spike, address-independent
 instruction order) be aligned to the RTL's actual cycle-level activity
 (scripts/extract_features.py only stores per-bit *transitions*, not raw
 values, so it can't answer "which cycle was the k-th instruction
-fetched on" -- this is a small, separate pass over the same VCD for
+issued on" -- this is a small, separate pass over the same VCD for
 exactly that).
 
-An instruction fetch completes on any cycle where mem_valid & mem_ready
-& mem_instr are all 1 (PicoRV32's native memory interface, see
-rtl/sim/top.v). The k-th True cycle index is the fetch cycle of the k-th
-dynamic instruction, in the same program order Spike traced.
+Originally watched mem_valid & mem_ready & mem_instr (any completed
+instruction-fetch bus transaction) -- but PicoRV32 speculatively fetches
+the sequential next instruction (PC+4) before a branch/jump resolves,
+and discards it if the branch is taken; that discarded fetch still
+completes a bus transaction, so it was being counted as a dynamic
+instruction Spike never actually executes. Confirmed by diffing RTL
+fetch addresses against Spike's committed-PC sequence: RTL had an extra
+fetch to PC+4 immediately after almost every taken branch, and it was
+worst (~16% drift) on the most loop-heavy benchmark (memstride), not the
+most muldiv-heavy one as first guessed in the PACE dataset builder's
+docstring.
+
+Fixed by watching `launch_next_insn` instead -- PicoRV32's own internal
+"this instruction is really being issued" signal (picorv32.v: asserted
+only when cpu_state==fetch && decoder_trigger, i.e. after the fetched
+instruction has actually been accepted into decode, not merely
+fetched). Verified exact parity with Spike's instruction count on every
+benchmark checked, including the worst-drift case (memstride: 2170 vs
+2170, zero mismatch, vs. 2514 counted by the old fetch-bus signal).
 
 Usage:
     python3 scripts/extract_insn_boundaries.py --vcd build/arith/trace.vcd --out data/features/arith/insn_cycles.npy
@@ -19,7 +34,7 @@ import argparse
 
 import numpy as np
 
-WATCH = {"top.cpu.mem_valid", "top.cpu.mem_ready", "top.cpu.mem_instr"}
+WATCH = {"top.cpu.launch_next_insn"}
 
 
 def extract(vcd_path, clk_path="top.clk"):
@@ -53,16 +68,15 @@ def extract(vcd_path, clk_path="top.clk"):
 
         if clk_id is None:
             raise SystemExit(f"clock signal '{clk_path}' not found")
-        if len(watch_id) != 3:
-            raise SystemExit(f"expected 3 watched signals, found {len(watch_id)}: {watch_id}")
+        if len(watch_id) != len(WATCH):
+            raise SystemExit(f"expected {len(WATCH)} watched signal(s), found {len(watch_id)}: {watch_id}")
 
         # Timestamp-batched: every value change belongs to the current
         # simulation instant (marked by the preceding "#<time>" line).
-        # Signals that update on the same clock edge as `clk` itself
-        # (mem_valid/mem_ready/mem_instr all do -- they're registered)
-        # must be applied together before checking the AND condition;
-        # checking inline per-line risks reading a stale value for
-        # whichever signal happens to be dumped after clk at that instant.
+        # launch_next_insn updates on the same clock edge as `clk` itself
+        # (it's derived from registered state) and must be applied before
+        # checking its value; checking inline per-line risks reading a
+        # stale value if it's dumped after clk at that instant.
         cur = {name: 0 for name in WATCH}
         pending = {}   # sig_id -> new value, changes queued for the current timestamp
         fetch_cycles = []

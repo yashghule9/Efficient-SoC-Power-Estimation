@@ -6,10 +6,22 @@
 //                         (see scripts/build_riscv_test.sh)
 //   +trace                enable waveform dump (trace.vcd / trace.fst)
 //   +max_cycles=<N>       simulation timeout (default 2,000,000 cycles)
+//
+// Parameters (RECALL config space, scripts/run_recall_config.sh):
+//   BARREL_SHIFTER, TWO_CYCLE_ALU, ENABLE_FAST_MUL, ENABLE_REGS_DUALPORT --
+//   genuine PicoRV32 microarchitecture knobs (not ISA-affecting), overridable
+//   at Verilator build time via -GPARAM=value. Defaults below match every
+//   non-RECALL build's prior hardcoded values exactly, so the SCOPE/PACE
+//   pipeline is unaffected unless these are explicitly overridden.
 
 `timescale 1ns / 1ps
 
-module top;
+module top #(
+    parameter BARREL_SHIFTER = 0,
+    parameter TWO_CYCLE_ALU = 0,
+    parameter ENABLE_FAST_MUL = 0,
+    parameter ENABLE_REGS_DUALPORT = 1
+);
     reg clk = 0;
     reg resetn = 0;
     wire trap;
@@ -33,13 +45,16 @@ module top;
     wire        sim_pass;
 
     picorv32 #(
-        .PROGADDR_RESET (32'h0000_0000),
-        .PROGADDR_IRQ   (32'h0000_0010),
-        .ENABLE_MUL     (1),
-        .ENABLE_DIV     (1),
-        .ENABLE_FAST_MUL(0),
-        .ENABLE_IRQ     (0),
-        .ENABLE_COUNTERS(1)
+        .PROGADDR_RESET       (32'h0000_0000),
+        .PROGADDR_IRQ         (32'h0000_0010),
+        .ENABLE_MUL           (1),
+        .ENABLE_DIV           (1),
+        .ENABLE_IRQ           (0),
+        .ENABLE_COUNTERS      (1),
+        .BARREL_SHIFTER       (BARREL_SHIFTER),
+        .TWO_CYCLE_ALU        (TWO_CYCLE_ALU),
+        .ENABLE_FAST_MUL      (ENABLE_FAST_MUL),
+        .ENABLE_REGS_DUALPORT (ENABLE_REGS_DUALPORT)
     ) cpu (
         .clk      (clk),
         .resetn   (resetn),

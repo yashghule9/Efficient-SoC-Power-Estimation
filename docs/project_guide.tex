@@ -1,0 +1,1243 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+
+\hypersetup{colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\warn}[1]{\textcolor{red!60!black}{\textbf{#1}}}
+
+\title{\textbf{Efficient SoC Power Estimation: Project Guide}\\
+\large Problem, approach, code map, results, and interview notes}
+\author{Yash Ghule}
+\date{Living document -- reflects the repository state as of 2026-10-04}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{One-page summary}
+% ============================================================
+
+Modern chips are designed in RTL (Verilog), and power is usually estimated
+by simulating the RTL on a workload, recording every signal's switching
+activity, and running that activity through a commercial power tool on a
+synthesized netlist. This works but is slow: simulation scales with
+design size and workload length, and every configuration of a
+configurable chip needs its own run.
+
+The reproduced paper, \emph{Efficient SoC Power Estimation With Machine
+Learning} (Pandit, Dey, Raghunathan, IEEE TVLSI 2026), proposes
+\textbf{ML-Power}, which attacks both bottlenecks with two learned
+components (plus an active-learning component we have not implemented):
+
+\begin{itemize}
+  \item \textbf{SCOPE} learns a small set of \emph{power proxies} (a few
+        signals whose toggling predicts power) and a linear power model per
+        block of the SoC, from the RTL activity of microbenchmarks.
+  \item \textbf{PACE} replaces the expensive RTL simulation that produces the
+        proxy activity with a seq2seq model that reads the instruction trace
+        and predicts the cycle-by-cycle activity of those proxies.
+  \item \textbf{RECALL} (not implemented) uses active learning to train one
+        model across configurations of a configurable IP.
+\end{itemize}
+
+Our work is a reproduction on an open-source pilot core (PicoRV32, RISC-V)
+with free tools (Verilator, Icarus, Yosys, the open sky130 PDK, Spike),
+because the paper's Synopsys/Cadence flow is commercial and license-gated.
+
+\textbf{Status (summary):}
+\begin{itemize}
+  \item SCOPE pilot: complete. Held-out test power error is
+        3.38\% (core) and 5.57\% (muldiv), using sky130-grounded labels.
+        The paper reports 3.18\% on a different, much larger chip, so this
+        is a sanity check, not a like-for-like comparison.
+  \item PACE pilot: working, but not yet at the paper's accuracy.
+        \code{core}'s activity accuracy (79.95\%) is a real result, checked against a
+        trivial all-zero baseline (66.69\%) and beating it by 13.3 points.
+        \textbf{\code{muldiv}'s activity accuracy (94.52\%) is \emph{not} a real result} --
+        its all-zero baseline is 95.06\%, higher than the model. This was caught late
+        (\code{paper\_reproduction/tables/table\_VI\_pace\_accuracy.md}) after earlier parts
+        of this document compared \code{muldiv}'s raw number to the paper's range without
+        checking the baseline first; treat every \code{muldiv}-activity claim made before
+        that table as superseded. Sequence-length error is not at the paper's level on
+        either block (best so far: 18.7\% \code{core}, 15.2\% \code{muldiv}, against the
+        paper's 1.7\%). Target: below 10\%. See the progress log at the end of this document.
+  \item \textbf{Integration (PACE's predicted activity $\to$ SCOPE's power model, end to
+        end), both blocks:} \code{core} 10.27\% power MAPE (sanity baseline 3.70\%);
+        \code{muldiv} 7.94\% (sanity baseline 5.83\%), combining \code{core}'s and
+        \code{muldiv}'s PACE models on the same windows since \code{muldiv}'s power model
+        borrows proxies from \code{core}. \code{muldiv}'s power error is lower than
+        \code{core}'s despite its activity-prediction number being invalid (below a trivial
+        baseline, see Section~9) -- power MAPE and activity accuracy measure different
+        things here; see the Integration section for why. This is the paper's actual
+        headline claim (``skip RTL simulation, still get usable power estimates''), measured directly for
+        the first time, not approximated from PACE's or SCOPE's metrics separately. The
+        paper claims under 7\%. See the Integration section.
+  \item RECALL: pilot done on a real 16-config PicoRV32 parameter space. Active-learning
+        selection clearly beats random sampling for \code{muldiv} (1.2\% error at 8 labeled
+        configs vs. 8.3\% for random); \code{core}'s chosen parameters barely affect its power,
+        so that result is inconclusive by construction, not by a flaw in the method. See the
+        RECALL section near the end of this document. Shakti C-class port: not started.
+\end{itemize}
+
+% ============================================================
+\section{Problem statement}
+% ============================================================
+
+\subsection{The problem}
+Power estimation is needed at design time, to choose between design
+alternatives, and at run time, through on-chip power meters. The accurate
+route (RTL simulation followed by a gate-level power tool) is too slow to run
+across many workloads or many configurations of one SoC.
+
+\subsection{What ML-Power changes}
+\begin{enumerate}
+  \item \textbf{Fewer signals to monitor.} Instead of the activity of every
+        signal, use a small set of power proxies per block. Fewer proxies means
+        cheaper runtime monitoring and cheaper power models.
+  \item \textbf{Faster activity.} Replace RTL simulation of a new workload with a
+        model that predicts proxy activity from the transaction-level trace.
+  \item \textbf{One model across configurations} (RECALL, future work).
+\end{enumerate}
+
+\subsection{What this repository tries to show}
+\begin{itemize}
+  \item That the SCOPE proxy-selection and power-model algorithm works on a
+        real, small RISC-V core, with honest held-out evaluation.
+  \item That a PACE-style seq2seq model can predict proxy activity from
+        instruction traces, and where it currently fails.
+  \item The engineering path to both: simulation harness, feature extraction,
+        power labels, trace alignment, dataset building, training, and
+        evaluation.
+\end{itemize}
+
+% ============================================================
+\section{Background}
+% ============================================================
+
+\subsection{Power proxies and the MCP regression}
+For each block, the target is the block's cycle-wise power. Each signal
+contributes features: its bit transitions in each cycle, and the logical AND of
+its current and previous value (the ``temporal'' feature). Many features are
+correlated, so SCOPE uses a Minimax Concave Penalty (MCP) regression, which
+drives most coefficients to exactly zero. The features that keep non-zero
+coefficients are the \emph{power proxies}. The \code{skglm} library provides
+the MCP solver. $\gamma = 3.0$ is fixed. The regularization strength
+$\alpha$ is not fixed: \code{fit\_mcp} in \code{run\_scope.py} searches it
+geometrically, per block, until the number of active features lands between
+8 and 64. The paper's own value (Table III, $\lambda = 0.01$) is a different
+parameterization, so do not quote it as ours.
+
+\subsection{Spatio-temporal correlation (SCOPE's key idea)}
+Blocks are not independent: activity in one block often appears in another
+block in the same or next cycle. SCOPE trains blocks in order of their total
+correlation, and each block may reuse proxies already selected for earlier
+blocks. This is Algorithm 1 in the paper, and \code{scripts/run\_scope.py}
+implements it. Reusing proxies reduces the total number of distinct proxies.
+
+\subsection{Sequence-to-sequence modeling (PACE)}
+A transaction-level trace (here, the instruction stream) is tokenized and
+encoded by an LSTM. A decoder then generates one row per cycle of proxy
+activity, and a STOP bit marks the end of the window. The predicted length is
+therefore the position of the first STOP. The paper's evaluation metric for
+length is MAPE, and for activity it is the fraction of correctly predicted
+bits.
+
+\subsection{Metrics used in this document}
+\begin{itemize}
+  \item \textbf{MAPE} (mean absolute percentage error): mean of
+        $|\hat{y}-y|/y \times 100\%$. Note that it divides by the true value,
+        so small true values produce large percentages.
+  \item \textbf{$R^2$}: fraction of variance explained by the power model.
+  \item \textbf{Activity accuracy}: fraction of (cycle, proxy) bits predicted
+        correctly by PACE, over the window's true length.
+  \item \textbf{Held-out test}: windows from benchmarks never used for
+        training or model selection.
+\end{itemize}
+
+% ============================================================
+\section{Approach}
+% ============================================================
+
+\subsection{Why an open-source pilot}
+The paper's flow (Synopsys VCS, Spyglass, FreePDK45) is commercial. We use
+Verilator/Icarus for simulation, Yosys with the open sky130 PDK for synthesis
+and real cell data, and Spike (riscv-isa-sim) for transaction traces.
+
+\subsection{Why PicoRV32 first}
+The paper's real target is the Shakti C-class core (privileged RISC-V).
+PicoRV32 is small and fully open. Its \code{core} and \code{muldiv}
+partition is structural: the multiplier and divider are separate sub-modules
+(\code{picorv32\_pcpi\_mul}, \code{picorv32\_pcpi\_div}), so the two-block split
+is real, not artificial.
+
+Two consequences:
+\begin{itemize}
+  \item The vendored RISC-V test suite does not run on PicoRV32, because its
+        startup code sets up CSRs that PicoRV32 does not implement. We wrote
+        our own minimal startup code and microbenchmarks in C.
+  \item PicoRV32's own testbench dumps every signal for up to a million
+        cycles, so we wrote a minimal testbench, \code{rtl/sim/}.
+\end{itemize}
+
+\subsection{SCOPE pipeline}
+\begin{enumerate}
+  \item Simulate each microbenchmark on the RTL, dumping a VCD trace.
+  \item Extract features per block: $C \times 2R_B$ matrix (bit transitions
+        and temporal features), where $C$ is cycles and $R_B$ is the number of
+        bits in the block.
+  \item Make power labels, in one of two ways:
+  \begin{itemize}
+    \item \textbf{Milestone A (synthetic):} a deterministic per-bit weight. Used
+          as a baseline and a sanity check.
+    \item \textbf{Milestone B (sky130):} Yosys synthesizes PicoRV32 to sky130
+          cells, and the liberty file gives each cell's capacitance and leakage.
+          Per-cycle power is the toggle activity weighted by real cell data.
+          This is the labelling we report, since it is grounded in a real library.
+  \end{itemize}
+  \item Run Algorithm 1 (\code{run\_scope.py}): order blocks by correlation, reuse
+        proxies across blocks, fit MCP per block, and evaluate on held-out benchmarks.
+\end{enumerate}
+
+\warn{Known limitation:} the power labels are proportional, not absolute. A
+naive conversion from toggles to nanowatts undercounts dynamic energy by
+orders of magnitude, because RTL toggle counting tracks only a few thousand
+representative bits, not the gate-level fanout. Milestone B uses a
+proportional baseline for this reason (see the docstring of
+\code{generate\_power\_labels\_liberty.py}).
+
+\subsection{PACE pipeline}
+\begin{enumerate}
+  \item \textbf{Transaction trace:} run each microbenchmark on Spike, giving
+        the executed instruction sequence (\code{run\_spike\_trace.py}).
+  \item \textbf{Tokenizer:} decode raw RV32IM words into tokens
+        (\code{pace\_tokenizer.py}). Vocabulary: 100 tokens. Immediates are
+        emitted as hexadecimal digits, so the vocabulary stays small. Each
+        instruction ends with \code{<EOT>}, and each window ends with \code{<EOW>}.
+  \item \textbf{Window:} group $N_w = 10$ instructions per window (the paper's
+        Table III value).
+  \item \textbf{Alignment:} map each instruction to the RTL cycle in which it
+        issues (\code{extract\_insn\_boundaries.py}). The window's cycles
+        become the target activity (\code{build\_pace\_dataset.py}).
+  \item \textbf{Model:} LSTM encoder and LSTM decoder with a 2-layer, 96-hidden
+        configuration and 32-dimensional embeddings (\code{pace\_model.py}).
+        The decoder emits sigmoid probabilities for each proxy and the STOP bit.
+  \item \textbf{Training:} BCE loss, with a large positive weight on the STOP
+        bit because it is 1 in only one row per window. Teacher forcing
+        decays from 0.69 to 0.30 over training. AdamW with dropout 0.5 and
+        weight decay $10^{-4}$ (\code{train\_pace.py}).
+  \item \textbf{Checkpoint selection:} by held-out sequence-length MAPE, not
+        by validation loss. Patience is 15 epochs.
+\end{enumerate}
+
+\subsection{Validation discipline}
+\begin{itemize}
+  \item Test benchmarks (\code{bitops}, \code{muldiv\_mix}) are never used for
+        training, model selection, or design choices. They were chosen so the
+        held-out set exercises the \code{muldiv} block (\code{muldiv\_mix} is
+        genuinely multiply/divide-heavy).
+  \item Validation is currently a random per-window split. This is a known
+        risk (see Section 9).
+\end{itemize}
+
+% ============================================================
+\section{Environment and tools}
+% ============================================================
+
+\begin{tabular}{@{}ll@{}}
+\toprule
+Need & Tool \\
+\midrule
+RTL simulation & Verilator 5.051 (via \code{oss-cad-suite}), Icarus Verilog \\
+Synthesis & Yosys (sky130 target) \\
+RISC-V compiler & \code{riscv-none-elf-gcc} 15.2 (xPack) \\
+ISA simulator & Spike (riscv-isa-sim) \\
+Python & 3.13, numpy, scipy, scikit-learn, skglm, pyvcd, matplotlib, PyTorch (CUDA) \\
+Documents & MiKTeX (\code{pdflatex}) \\
+\bottomrule
+\end{tabular}
+
+The RTL and RISC-V toolchain runs in WSL Ubuntu (the shell scripts need bash
+and the tool paths). The Python training uses the Windows install, which has
+CUDA. Scripts in \code{scripts/} are run from the repository root.
+
+% ============================================================
+\section{Repository map}
+% ============================================================
+
+\subsection{Top level}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Path & What it is \\
+\midrule
+\code{README.md} & Overview, status, reproduction steps \\
+\code{docs/} & Charts and the HTML scorecard (see Section 8) \\
+\code{rtl/sim/top.v} & Testbench: PicoRV32 + memory, ebreak ends a run \\
+\code{rtl/sim/sim\_memory.v} & Behavioral memory model (testbench only) \\
+\code{benchmarks/common/} & \code{start.S}, \code{link.ld} (RTL base 0x0), \code{link\_spike.ld} (Spike base 0x10000) \\
+\code{benchmarks/train/<name>/main.c} & Microbenchmarks (12 directories, see below) \\
+\code{config/blocks.json} & The core / muldiv block partition \\
+\code{scripts/} & All pipeline code (see below) \\
+\code{data/} & Generated data; mostly gitignored (see Data outputs below) \\
+\code{build/} & Simulation output, Spike traces, synthesis, logs (gitignored) \\
+\code{third\_party/} & Submodules: picorv32, riscv-tests, embench-iot; \code{sky130\_pdk} (fetched) \\
+\code{Efficient\_SoC\_Power\_Estimation\_With\_Machine\_Learning.pdf} & The paper (untracked in git) \\
+\code{explore.ipynb} & Exploratory notebook (not part of the documented pipeline) \\
+\bottomrule
+\end{tabular}
+
+\subsection{Microbenchmarks}
+All use a volatile pointer to \code{0x00020000} for stores, so activity is
+visible in the trace. Each has a header comment saying what it stresses.
+
+\begin{tabular}{@{}lll@{}}
+\toprule
+Benchmark & Stresses & Used for \\
+\midrule
+\code{arith} & dense ALU plus mul/div & SCOPE train, PACE train \\
+\code{branchy} & branches on the loop counter & SCOPE train, PACE train \\
+\code{memstride} & strided word loads and stores & SCOPE train, PACE train \\
+\code{callheavy} & recursive Fibonacci (calls, returns, stack) & SCOPE train, PACE train \\
+\code{smoke} & short arithmetic, modulo, stores & SCOPE train, PACE train \\
+\code{divheavy} & real divide and remainder by loop variable & SCOPE train, PACE train \\
+\code{bitops} & shifts, rotates, masks & \textbf{held-out test} \\
+\code{muldiv\_mix} & multiply/divide with mixed signs & \textbf{held-out test} \\
+\code{byteops} & byte and halfword loads and stores & PACE train only \\
+\code{sort} & bubble sort, branches on loaded data & PACE train only \\
+\code{vecdot} & vector dot product & PACE train only \\
+\code{matrix} & 6x6 matrix multiply & PACE train only \\
+\bottomrule
+\end{tabular}
+
+\subsection{scripts/ (what each file does)}
+\begin{tabular}{@{}ll@{}}
+\toprule
+File & Role \\
+\midrule
+\code{run\_benchmark.sh} & Compile one benchmark, build Verilator model, simulate to \code{trace.vcd} \\
+\code{extract\_features.py} & VCD to per-block $C \times 2R_B$ feature matrix (SCOPE) \\
+\code{generate\_power\_labels.py} & Milestone A synthetic labels \\
+\code{fetch\_sky130\_liberty.sh} & Downloads the sky130 liberty file \\
+\code{synth\_picorv32\_sky130.ys} & Yosys script: PicoRV32 to sky130 netlist \\
+\code{lib\_power\_model.py} & Parses liberty and netlist for per-cell capacitance/leakage \\
+\code{generate\_power\_labels\_liberty.py} & Milestone B sky130 labels \\
+\code{run\_scope.py} & Algorithm 1: correlation ordering, proxy sharing, MCP, held-out eval \\
+\code{plot\_scope\_results.py} & Builds \code{docs/scope\_results.png} \\
+\code{plot\_paper\_comparison.py} & Builds \code{docs/paper\_comparison.png} (SCOPE vs paper) \\
+\code{run\_spike\_trace.py} & Compile a benchmark for Spike and record the committed instruction trace \\
+\code{extract\_insn\_boundaries.py} & VCD to per-instruction issue cycle (PACE alignment) \\
+\code{pace\_tokenizer.py} & RV32IM word to token sequence (100-token vocabulary) \\
+\code{pace\_model.py} & LSTM encoder and decoder, STOP bit, binned length head, decode-time STOP prior \\
+\code{build\_pace\_dataset.py} & Windows, aligns, and pickles PACE training examples \\
+\code{train\_pace.py} & PACE training (binned length loss, length weighting), checkpoint selection, held-out evaluation \\
+\code{sweep\_stop\_prior.py} & Eval-only sweep of the decode-time STOP prior gamma \\
+\code{plot\_pace\_paper\_comparison.py} & Builds \code{docs/pace\_paper\_comparison.png} \\
+\bottomrule
+\end{tabular}
+
+\subsection{Data outputs}
+\begin{itemize}
+  \item \code{data/scope\_results/pilot\_run\_labels.json} (synthetic labels) and
+        \code{pilot\_run\_labels\_liberty.json} (sky130 labels). These are
+        tracked in git and are the source of truth for SCOPE's selected proxies.
+  \item \code{data/pace\_results/\{core,muldiv\}/results.json} are tracked.
+        \code{model.pt} files are gitignored and regenerable.
+  \item \code{data/features/}, \code{data/labels\_liberty/}, \code{data/pace/}
+        are gitignored and regenerable from the pipeline.
+\end{itemize}
+
+% ============================================================
+\section{Reproducing the pipeline}
+% ============================================================
+
+The full sequence is in \code{README.md} under ``Reproducing''. In short:
+
+\begin{enumerate}
+  \item Simulate each microbenchmark: \code{scripts/run\_benchmark.sh benchmarks/train/<name> 500000}.
+  \item Extract SCOPE features: \code{scripts/extract\_features.py --vcd ...}.
+  \item Make power labels: Milestone A or B.
+  \item Run SCOPE: \code{scripts/run\_scope.py --benchmarks ... --test-benchmarks bitops muldiv\_mix}.
+  \item For PACE: Spike trace, instruction boundaries, dataset, then
+        \code{scripts/train\_pace.py --block core} and \code{--block muldiv}.
+\end{enumerate}
+
+% ============================================================
+\section{Results}
+% ============================================================
+
+\subsection{SCOPE}
+Source: \code{data/scope\_results/pilot\_run\_labels\_liberty.json} (sky130 labels).
+
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Block & Own proxies & Reused & Total proxies & Held-out $R^2$ & Held-out MAPE \\
+\midrule
+core & 9 & 0 & 9 & 0.79 & 3.38\% \\
+muldiv & 7 & 6 & 13 & 0.29 & 5.57\% \\
+\midrule
+Total distinct & & & 22 & & \\
+\bottomrule
+\end{tabular}
+
+The synthetic-label run (\code{pilot\_run\_labels.json}) gives held-out MAPE
+of 4.46\% (core) and 9.48\% (muldiv), with $R^2$ of 0.78 and 0.09.
+
+\textbf{Paper comparison} (\code{docs/paper\_comparison.png}): the paper's SCOPE
+row on Shakti C-class (Table V) has 123 proxies and 3.18\% MAPE, on a larger
+chip with 4 blocks and a commercial flow. We do not claim parity.
+
+\subsection{PACE}
+Source: \code{data/pace\_results/\{core,muldiv\}/results.json}.
+
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Block & Length MAPE (held-out) & Activity acc.\ (held-out) & Train windows & Notes \\
+\midrule
+core & 27.0\% & 80.1\% & 4,323 & stride 10, old alignment \\
+muldiv & 31.6\% & 93.9\% & 4,323 & stride 10, old alignment \\
+\bottomrule
+\end{tabular}
+
+\warn{Reproducibility caveat:} these numbers were produced with the old
+instruction alignment, which counted squashed speculative fetches as
+instructions (see Section 9). Those runs used the 4,323-window dataset, which
+is no longer on disk. \code{data/pace/} now holds an 8,642-window dataset with
+the corrected alignment and stride 5. Regenerating the canonical results
+needs the old alignment restored, or a re-run on the new dataset (which we
+attempted; see Section 9).
+
+\textbf{Paper reference:} length MAPE 1.7\% (Fig.~6a); activity accuracy per
+block 78.21\% to 89.31\% (Table VI, mean about 84.7\%).
+
+\subsection{Diagnosis of length error (current)}
+Length error is not spread evenly. Per true length, on the held-out test set:
+
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+True length & Share of windows & MAPE core & MAPE muldiv & Share of total error \\
+\midrule
+41--80 cycles & 54\% & 8.7\% & 8.0\% & about 10--13\% \\
+81+ cycles & 46\% & 36.0\% & 47.4\% & about 84--88\% \\
+\bottomrule
+\end{tabular}
+
+On windows over 80 cycles, the model under-predicts length by about 40
+cycles (core) and about 53 (muldiv). This is a systematic early stop, not
+random noise. The autoregressive STOP decision has to count to more than 100
+steps, and errors compound. This is the motivation for the length-head
+change planned as the next step.
+
+% ============================================================
+\section{Findings and lessons so far}
+% ============================================================
+
+These are the things that went wrong or surprised us. They are good interview
+material, because they show the reasoning behind the design.
+
+\begin{enumerate}
+  \item \textbf{Instruction alignment bug.} The RTL instruction count ran
+        4--16\% ahead of Spike's. The cause: PicoRV32 speculatively fetches
+        PC+4 before a taken branch resolves, and discards it. That fetch was
+        counted as an instruction. Diagnosis: diffing the RTL fetch address
+        sequence against Spike's committed-PC sequence showed an extra fetch at
+        PC+4 after almost every taken branch. The fix watches
+        \code{top.cpu.launch\_next\_insn} (PicoRV32's internal ``instruction
+        issued'' signal) instead. After the fix, all 12 benchmarks match
+        Spike's count exactly.
+  \item \textbf{Validation noise.} Validation MAPE moves by 10 or more points
+        between adjacent epochs. Selecting the best raw epoch, or the best
+        smoothed epoch, gave held-out results that varied widely (27\% to
+        42\% for adjacent epochs). The lesson: a single-epoch selection on a
+        small validation set is a noise-fitting problem.
+  \item \textbf{Regularization helped.} Raising dropout from 0.3 to 0.5 and
+        adding weight decay reduced held-out MAPE in both blocks. The epoch
+        log showed overfitting: training loss kept falling while validation
+        peaked around epoch 5.
+  \item \textbf{More data was mixed.} Going from 6 to 10 benchmarks improved
+        core (30.6\% to 27.0\%) and worsened muldiv (24.5\% to 31.6\%). We could
+        not separate real effect from noise with one seed per condition.
+  \item \textbf{A STOP-bit imbalance bug.} STOP is 1 in one row per window, and
+        the first model never emitted it. Fix: a large \code{pos\_weight} on the
+        STOP channel, and a teacher-forcing floor. This reduced held-out length
+        MAPE from above 60\% to about 36\%.
+  \item \textbf{Held-out sets must be checked.} The first held-out split barely
+        exercised the muldiv block, so the first muldiv number was noise.
+        Adding \code{muldiv\_mix} gave a meaningful test.
+\end{enumerate}
+
+% ============================================================
+\section{Open issues and risks}
+% ============================================================
+
+\begin{enumerate}
+  \item \textbf{Reproducibility of the canonical PACE numbers} (see Section 8.2).
+  \item \textbf{The last overlapping-window run regressed:} core held-out
+        length MAPE rose to 40\% and activity accuracy fell to 65\%. Three things
+        changed at once (alignment fix, overlapping windows at stride 5, and a
+        benchmark-level validation split that put about 25\% of the data in
+        validation). The run was deleted, and the cause is not yet isolated.
+  \item \textbf{Validation split:} the greedy benchmark-level split produced a
+        validation set of about 25\% rather than the 15\% target.
+  \item \textbf{Scale:} 10 microbenchmarks against the paper's full RISC-V
+        suites. This is the most likely root cause of the remaining length gap.
+  \item \textbf{Power labels:} proportional sky130 labels, not absolute watts.
+        The paper's Spyglass ground truth is not available.
+  \item \textbf{RECALL and the Shakti port:} not started.
+  \item \textbf{Paper numbers in the plots:} the PACE activity-accuracy bar uses
+        the mean of Table VI. The paper's own Core row is shown as a reference line.
+\end{enumerate}
+
+% ============================================================
+\section{Where things are, and how to explain them}
+% ============================================================
+
+\begin{itemize}
+  \item \textbf{``What is the problem?''} Power estimation by RTL simulation
+        is too slow. ML-Power replaces the two slow parts with learned models.
+  \item \textbf{``What is a power proxy?''} A signal whose toggling predicts a
+        block's power. SCOPE selects them with an MCP regression.
+  \item \textbf{``Why PicoRV32?''} It is open, small, and has a real
+        multiply/divide split. The paper's Shakti core is the next target.
+  \item \textbf{``Why is your number not 3.18\%?''} Different chip, different
+        labels (proportional sky130 vs Spyglass), different benchmark set. The
+        comparison is a sanity check.
+  \item \textbf{``What is PACE's output?''} A per-cycle, per-proxy activity
+        trace for one window of instructions, plus a STOP bit that sets the
+        length.
+  \item \textbf{``What is your weakest number?''} Length MAPE for PACE: 27\%
+        to 32\% against the paper's 1.7\%. The error is systematic, concentrated
+        on long windows, and we know where it comes from.
+  \item \textbf{``What would you do next?''} A length head regressing
+        log-length, seed averaging, then more long-window data.
+\end{itemize}
+
+% ============================================================
+\section{Glossary}
+% ============================================================
+
+\begin{description}
+  \item[RTL] Register-transfer level design, here Verilog.
+  \item[VCD] Value Change Dump, a per-signal activity trace.
+  \item[PCPI] Pico co-processor interface; how PicoRV32 hands off mul/div.
+  \item[MCP] Minimax Concave Penalty, a sparse regression penalty.
+  \item[Proxy] A signal selected to predict power.
+  \item[Transaction trace] The instruction stream from an ISA simulator.
+  \item[Window] A group of $N_w=10$ consecutive instructions.
+  \item[STOP bit] PACE's end-of-activity marker.
+  \item[Held-out test] Benchmarks excluded from all training and selection.
+  \item[sky130] SkyWater 130 nm open PDK.
+\end{description}
+
+% ============================================================
+\section{Progress log}
+% ============================================================
+
+Newest entries last. Each entry gives the change, the held-out result
+(bitops, muldiv\_mix), and whether it was kept. ``Kept'' means the result is
+in the repository; ``discarded'' means the weights were deleted.
+
+\subsection{Earlier work (summarized)}
+\begin{itemize}
+  \item \textbf{SCOPE pilot, PicoRV32, sky130 labels.} Held-out MAPE 3.38\% (core), 5.57\% (muldiv). Kept.
+  \item \textbf{PACE first version.} Length MAPE 36.5\% (core), 39.0\% (muldiv); activity accuracy 78.9\%, 93.5\%. Checkpoint chosen by validation BCE loss.
+  \item \textbf{Checkpoint selection by length MAPE} (instead of BCE). Small gain. Kept.
+  \item \textbf{Regularization} (dropout 0.5, AdamW weight decay $10^{-4}$, patience 15). Core 30.6\%, muldiv 24.5\%. Kept as defaults.
+  \item \textbf{Ten training benchmarks, 4,323 windows.} Core 27.0\%, muldiv 31.6\%; mixed. Kept as the canonical results in \code{data/pace\_results/}.
+  \item \textbf{Smoothed (windowed) checkpoint selection.} Adjacent epochs gave 27\% and 42\%. Reverted; left as an option, default off.
+\end{itemize}
+
+\subsection{This round: fixing length error}
+\begin{itemize}
+  \item \textbf{Diagnosis.} Error is concentrated on windows over 80 cycles
+        (about 85\% of total error), with a systematic under-prediction of
+        about 40 to 53 cycles. Short windows are fine. Kept as a finding.
+  \item \textbf{Instruction-alignment fix.} Watch PicoRV32's \code{launch\_next\_insn}
+        instead of the instruction-fetch bus. All 12 benchmarks now match
+        Spike's instruction count exactly. Kept (\code{extract\_insn\_boundaries.py}).
+  \item \textbf{Overlapping windows (stride 5) with benchmark-level validation split.}
+        Core length MAPE rose to 40\% and activity accuracy fell to 65\%. Discarded.
+  \item \textbf{Direct log-length regression head.} The head memorizes: train
+        MAPE about 3\%, test 33\%. Core test length MAPE 33.5\%, activity 74.7\%. Discarded.
+  \item \textbf{Stride 10, same head, same split.} Test STOP 27.9\%, head 32.7\%,
+        activity 70.0\%. Showed the regression is not caused by overlap alone.
+        Discarded.
+  \item \textbf{Binned length classifier} (32 bins of 8 cycles) with length-weighted
+        cross-entropy, $w_i = (L_i/L_{\mathrm{avg}})^{0.5}$. Test head MAPE 28.7\%,
+        activity 77.0\%, train head MAPE 16.6\% (less memorization). The best
+        validation epoch was 2, so the model overfits quickly. Kept as a
+        candidate; weights are in \code{data/pace\_results/core\_cls/}.
+  \item \textbf{Decode-time STOP prior.} Adds $\gamma \cdot \mathrm{logit}\,P(L \le t{+}1)$
+        to the STOP logit, using the binned length distribution. Eval-only sweep
+        on the same weights:
+
+  \begin{center}
+  \begin{tabular}{@{}rrrrr@{}}
+  \toprule
+  $\gamma$ & Val STOP MAPE & Val activity & Test STOP MAPE & Test activity \\
+  \midrule
+  0    & 36.8\% & 0.711 & 45.0\% & 0.770 \\
+  0.25 & 34.7\% & 0.712 & 42.8\% & 0.769 \\
+  0.5  & 33.1\% & 0.715 & 40.3\% & 0.769 \\
+  1    & 30.1\% & 0.719 & 34.6\% & 0.768 \\
+  2    & 26.8\% & 0.725 & 30.0\% & 0.769 \\
+  4    & 26.0\% & 0.729 & 26.7\% & 0.769 \\
+  8    & 26.0\% & 0.731 & 25.1\% & 0.770 \\
+  \bottomrule
+  \end{tabular}
+  \end{center}
+
+        Chosen by validation: $\gamma = 4$, test 26.7\%. This is the best
+        \code{core} length number so far, but it is comparable to the canonical
+        27.0\%, not a clear improvement. Kept as an option (\code{--stop-prior-gamma}).
+  \item \textbf{ALiBi positional bias.} Not applicable to the current LSTM decoder,
+        which has no attention. It would need a Transformer decoder. Not started; needs approval.
+\end{itemize}
+
+\subsection{Probes that decided the next step}
+\begin{itemize}
+  \item \textbf{Length error on seen versus unseen windows} (binned head, \code{core}):
+        on training windows of 81--120 cycles the error is 46\%, and on 121+ it is 58\%.
+        So the model underfits long windows even on data it was trained on. This is not
+        memorization, and it is not an extrapolation failure. ALiBi targets extrapolation,
+        so it is the wrong fix. Kept as a finding.
+  \item \textbf{Linear model on token counts} (ridge regression on the bag of tokens, no
+        sequence model): held-out MAPE 5\% on 81--120 cycles and 4\% on 121+, but 26\% on
+        41--80 cycles. The long-window length is predictable from the instruction mix, so
+        the information is there. The LSTM's final hidden state does not carry it for long
+        sequences. Next step: feed pooled token-count features into the length head.
+\end{itemize}
+
+\subsection{Token-count length head (kept)}
+\begin{itemize}
+  \item \textbf{Change.} The length head now takes the LSTM's final hidden state
+        concatenated with $\log(1 + \mathrm{count})$ of each token in the window
+        (the bag of tokens). Motivated by the linear-model probe above.
+  \item \textbf{Result, held-out test (\code{core}):} direct head MAPE \textbf{18.9\%}
+        (from 28.7\%); activity accuracy 77.5\%; train head MAPE 9.0\%.
+        Without the STOP prior the STOP decode is 39.5\%.
+  \item \textbf{With the STOP prior} (gamma chosen on validation): gamma 2 gives
+        validation 21.6\% and test \textbf{20.2\%}, activity 78.7\%. Gamma 4 scores
+        16.8\% on test, but it was not the validation choice, so it is not reported as the result.
+  \item \textbf{Status.} Best \code{core} length number so far, and the first
+        clear gain since the regularization change. Still about twice the 10\%
+        target. Weights kept in \code{data/pace\_results/core\_tok/}.
+\end{itemize}
+
+\subsection{Token-count length head on muldiv (kept)}
+\begin{itemize}
+  \item \textbf{Result, held-out test (\code{muldiv}):} direct head MAPE \textbf{16.3\%}
+        (canonical 31.6\%); activity accuracy 94.9\%; train head MAPE 6.2\%.
+  \item \textbf{With the STOP prior} (gamma chosen on validation, gamma 2, validation 26.6\%):
+        test \textbf{15.2\%}, activity 94.5\%.
+  \item \textbf{Status.} Best \code{muldiv} length number so far. Still above the
+        10\% target. Weights kept in \code{data/pace\_results/muldiv\_tok/}.
+\end{itemize}
+
+\subsection{Length-bucket breakdown, current models (held-out test)}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Block & True length & Windows & Head MAPE & STOP MAPE (gamma 2) & Share of head error \\
+\midrule
+core   & 41--80   & 340 & 6.4\%  & 6.0\%  & 13\% \\
+core   & 81--120  & 240 & 31.3\% & 31.7\% & \textbf{71\%} \\
+core   & 121+     & 48  & 22.1\% & 37.5\% & 15\% \\
+muldiv & 41--80   & 340 & 7.7\%  & 8.9\%  & 19\% \\
+muldiv & 81--120  & 240 & 22.7\% & 16.1\% & \textbf{61\%} \\
+muldiv & 121+     & 48  & 22.1\% & 31.7\% & 18\% \\
+\bottomrule
+\end{tabular}
+
+The 1--40 bucket has only 4 windows, with errors near 300\%. They inflate the
+overall mean, so the bucket view is the more honest one.
+
+\subsection{Plan to reach 10\%}
+Ordered by expected payoff per unit of effort. Each step is a single change, so
+its effect can be read off directly.
+
+\begin{enumerate}
+  \item \textbf{Ablate the LSTM summary out of the length head.} The bag-of-tokens
+        linear model reaches 5\% on 81--120 windows, while the network reaches 31\%.
+        That gap suggests the LSTM summary is adding noise for long windows. Train a
+        head that uses only the token counts, with the same loss and bins. If it
+        matches the ridge result, the LSTM is the problem; if not, the head training is.
+  \item \textbf{Replace bin-centre prediction with an expected length.} With 8-cycle
+        bins, the centre rounding alone costs up to about 4 cycles, which is roughly
+        7\% on a 60-cycle window. That is a floor on the 41--80 bucket. Predict
+        $\sum_b p_b \cdot \mathrm{centre}_b$, or use finer bins (4 cycles).
+  \item \textbf{Stack the two predictors.} Use the linear token-count model as a
+        baseline and let the network predict the residual. This combines what the
+        linear model does well on long windows with what the network does on short ones.
+  \item \textbf{Check the signed bias on 81--120 windows.} If the network still
+        under-predicts there, raise the length weight or the alpha for long windows.
+  \item \textbf{Average several seeds.} Validation swings of 10 or more points mean
+        single-seed numbers are noisy. Report mean and spread over 3--5 seeds before
+        claiming a result.
+  \item \textbf{More long-running training programs}, only if steps 1--5 leave the
+        81+ bucket above 10\%. Earlier, adding windows from the same programs did not help.
+\end{enumerate}
+
+\subsection{Step 1 of the plan: counts-only length head (not kept as default)}
+\begin{itemize}
+  \item \textbf{Change.} Length head uses token counts only, no LSTM summary (\code{--len-input counts}).
+  \item \textbf{Held-out test, \code{core}:} head MAPE 17.5\% (vs 18.9\% with the LSTM summary).
+        81--120 cycles: 25.0\% (vs 31.3\%), bias $-20$ cycles. But activity accuracy fell to 64.7\%
+        (vs 77.5\%), because the encoder then gets no length gradient. Kept the LSTM summary as default.
+  \item \textbf{Correction to the earlier probe.} The linear model's 5\% on 81--120 cycle
+        windows is a test-set result. On validation the same linear model gets 12\% on
+        81--120 and 22\% on 41--80. The network's validation error is about 15.6\% overall.
+        So the linear model is not clearly better, and the gap is smaller than the test set suggested.
+  \item \textbf{Measurement caveat.} The held-out test set is two programs (\code{bitops},
+        \code{muldiv\_mix}), and the validation set is three. Differences of a few points between
+        models are within the noise of so few programs. The plan therefore needs a
+        leave-one-benchmark-out evaluation over all 12 programs before any result is called final.
+\end{itemize}
+
+\subsection{Leave-one-benchmark-out evaluation (12 programs, \code{core}, length head only)}
+Each of the 12 microbenchmarks is held out in turn. Length MAPE on the held-out program:
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Held-out program & Windows & Ridge (counts) & Binned linear head \\
+\midrule
+arith      & 287  & 12.5\% & 27.9\% \\
+bitops     & 342  & 46.3\% & 15.2\% \\
+branchy    & 648  & 10.3\% & 31.7\% \\
+byteops    & 922  & 13.2\% & 35.3\% \\
+callheavy  & 1042 & 71.9\% & 28.3\% \\
+divheavy   & 154  & 8.7\%  & 22.9\% \\
+matrix     & 220  & 14.7\% & 33.7\% \\
+memstride  & 217  & 8.7\%  & 23.7\% \\
+muldiv\_mix & 290 & 6.9\%  & 28.0\% \\
+smoke      & 407  & 8.7\%  & 6.0\% \\
+sort       & 284  & 28.0\% & 17.0\% \\
+vecdot     & 142  & 10.7\% & 8.2\% \\
+\midrule
+Mean (std) & & 20.1\% (19.0) & 23.2\% (9.2) \\
+Worst      & & 71.9\% & 35.3\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item The binned linear head is stable across programs; ridge is excellent on most
+        programs but fails badly on \code{callheavy} (recursive calls).
+  \item Neither predictor is near 10\% on an unseen program. The expected length error
+        on a new program is about 20--25\%, which is higher than the two-program
+        held-out numbers reported earlier. Those earlier numbers were optimistic.
+  \item The error depends on which program is held out, so generalization across
+        programs, rather than the test split, is the main problem to solve.
+\end{itemize}
+
+\subsection{Call-heavy programs added, 16-program leave-one-out (\code{core}, length head)}
+Four new call-heavy microbenchmarks were added to the training pool:
+\code{calltree} (recursive binary tree build and traversal), \code{fnptr} (indirect calls through a
+function-pointer table), \code{ackermann} (deep recursion) and \code{hanoi} (many short calls).
+Each was simulated on the RTL, traced on Spike, and aligned exactly as before. The training data
+grew to 16,302 windows, and the leave-one-out evaluation now covers 16 programs.
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Held-out program & Windows & Ridge (counts) & Binned linear head \\
+\midrule
+ackermann & 2964 & 7.2\% & 4.9\% \\
+arith     & 287  & 10.3\% & 23.7\% \\
+bitops    & 342  & 41.9\% & 11.9\% \\
+branchy   & 648  & 9.8\% & 22.4\% \\
+byteops   & 922  & 20.4\% & 34.3\% \\
+callheavy & 1042 & 5.8\% & 7.5\% \\
+calltree  & 5882 & 14.1\% & 16.6\% \\
+divheavy  & 154  & 9.5\% & 28.6\% \\
+fnptr     & 780  & 12.7\% & 23.7\% \\
+hanoi     & 2353 & 16.8\% & 19.0\% \\
+matrix    & 220  & 11.6\% & 36.0\% \\
+memstride & 217  & 9.0\% & 25.3\% \\
+muldiv\_mix & 290 & 8.4\% & 25.0\% \\
+smoke     & 407  & 4.5\% & 4.4\% \\
+sort      & 284  & 8.0\% & 13.7\% \\
+vecdot    & 142  & 8.3\% & 8.0\% \\
+\midrule
+Mean (std) & & 12.4\% (8.6) & 19.1\% (9.7) \\
+Worst      & & 41.9\% (bitops) & 36.0\% (matrix) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Call-heavy coverage worked for the failure it targeted.} \code{callheavy} went
+        from 72\% to 5.8\% for ridge (from 28\% to 7.5\% for the binned head). The mean error
+        for ridge fell from 20.1\% to 12.4\%.
+  \item \textbf{The worst case has moved.} \code{bitops} is now the hardest program for ridge
+        (42\%), and \code{matrix} and \code{byteops} are hard for the binned head. Those programs
+        look like nothing else in the pool.
+  \item \textbf{Caveat.} The four new programs make up 73\% of the training windows (11,979 of 16,302), so the
+        models now lean toward call-heavy behaviour. The leave-one-out numbers still measure
+        generalization to a held-out program, but a more balanced pool may be needed.
+\end{itemize}
+
+\subsection{Does balancing the pool help? (per-program training cap)}
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Training cap per program & Ridge mean & Ridge worst & Binned mean & Binned worst \\
+\midrule
+none (all 16,302 windows) & 12.4\% & 41.9\% & 19.1\% & 36.0\% \\
+1000 windows              & 12.7\% & 43.2\% & 20.3\% & 37.3\% \\
+500 windows               & 12.8\% & 43.4\% & 21.7\% & 38.4\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Capping the call-heavy programs made every number slightly worse. The imbalance is not what
+limits generalization; the call-heavy windows help the held-out programs overall. The
+held-out program is never capped, so these figures are comparable.
+
+\subsection{Sequence model on the 14-program pool (discarded)}
+\begin{itemize}
+  \item \textbf{Protocol.} Train on the 14 non-test programs, no validation set, fixed 15
+        epochs, final model kept, STOP-prior gamma fixed at 2 in advance. Held-out test:
+        \code{bitops} and \code{muldiv\_mix}.
+  \item \textbf{Result, \code{core}:} head MAPE 24.0\%, STOP decode 24.2\%, activity 78.1\%,
+        train head MAPE 5.9\%. Worse than the 10-program model (18.9\% head, 20.2\% STOP).
+  \item \textbf{Interpretation.} Adding the call-heavy programs fit the training data well
+        but did not transfer to the two test programs. The protocol also differs from the
+        earlier runs (fixed epochs and a different teacher-forcing schedule), so this is not a
+        perfectly clean comparison.
+  \item \textbf{Decision.} Discarded and deleted. The \code{muldiv} run was stopped before it
+        started, so no \code{muldiv} result exists for this protocol.
+\end{itemize}
+
+\subsection{Expected length versus bin centre (eval only, discarded)}
+\begin{itemize}
+  \item \textbf{Test.} Predict the probability-weighted mean length of the bins, instead of
+        the centre of the most likely bin, on the existing token-count models. No training.
+  \item \textbf{Result.} \code{core}: expected 21.6\% against 18.9\% for the bin centre.
+        \code{muldiv}: expected 22.2\% against 16.3\%.
+  \item \textbf{Interpretation.} Averaging over the bins pulls predictions toward the middle
+        of the distribution, which costs more than the rounding it removes. The
+        quantization hypothesis from the plan was wrong, and the bin-centre prediction stays.
+\end{itemize}
+
+\subsection{Blending the network with ridge (eval only, kept as a candidate)}
+\begin{itemize}
+  \item \textbf{Method.} Geometric blend of the token-count network's length prediction and a
+        ridge regression on token counts, $\log \hat{L} = w \log \hat{L}_{\mathrm{net}} + (1-w)\log \hat{L}_{\mathrm{ridge}}$.
+        Both are trained on the same 10-program training split, and the weight $w$ is chosen on
+        the validation programs (\code{sort}, \code{vecdot}, \code{branchy}), not on test.
+  \item \textbf{Result, held-out test (length head only):}
+        \code{core}: network 18.9\%, ridge 16.7\%, blend \textbf{15.5\%} (chosen $w = 0.1$).
+        \code{muldiv}: network 16.3\%, ridge 16.7\%, blend \textbf{13.4\%} (chosen $w = 0.3$).
+  \item \textbf{Caveat.} This only blends the length estimates. The STOP-based decode used for
+        activity is unchanged. The test set is still two programs, and the blend is still above
+        the 10\% target.
+\end{itemize}
+
+\subsection{Blend across 16 programs (leave-one-out, linear predictors only)}
+Network leave-one-out would need 16 retrainings, so this check blends ridge with the binned
+linear head instead. Blend weights are fixed in advance and were not tuned on the held-out program.
+
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Predictor & Mean & Std & Worst \\
+\midrule
+Ridge alone              & 12.4\% & 8.6 & 41.9\% (\code{bitops}) \\
+Binned head alone        & 19.1\% & 9.7 & 36.0\% (\code{matrix}) \\
+Blend, 0.25 binned       & 12.8\% & 6.3 & 30.2\% (\code{bitops}) \\
+Blend, 0.5 binned        & 14.1\% & 5.9 & 25.0\% (\code{byteops}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item Blending does not improve the average: ridge alone is best on the mean.
+  \item It does improve robustness: the worst program falls from 42\% to 30\%, and the spread
+        shrinks. The 0.25 blend is the most balanced of those tested.
+  \item This check does not include the sequence network, so it does not show whether the
+        network blend will hold up across programs.
+\end{itemize}
+
+\subsection{Feature scaling and bigrams (16-program leave-one-out, ridge)}
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Features & Mean & Std & Worst & \code{bitops} \\
+\midrule
+Token counts, unscaled (previous)  & 12.4\% & 8.6 & 41.9\% & 41.9\% \\
+\textbf{Token counts, standardized} & \textbf{10.1\%} & \textbf{3.9} & \textbf{19.7\%} & \textbf{6.7\%} \\
+Token counts + bigrams, unscaled   & 31.6\% & 12.8 & 61.4\% & 41.5\% \\
+Token counts + bigrams, standardized & 34.3\% & 16.2 & 72.4\% & 62.8\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item \textbf{Scaling was the problem, not the features.} Standardizing the token counts
+        (fit on the training programs only, per fold) brings the mean to 10.1\% and the worst
+        case to 19.7\%. This is the best cross-program length result so far, from a model that
+        costs seconds to fit.
+  \item \textbf{Bigrams hurt badly.} Rare token pairs take extreme values on unseen programs,
+        and the linear model extrapolates from them. They are dropped.
+  \item \textbf{Implication for the network.} Its length head receives unstandardized
+        $\log(1+\mathrm{count})$ inputs, so the same scaling issue may hold back the sequence
+        model. Standardizing those inputs is a cheap change to test.
+\end{itemize}
+
+\subsection{Standardized length-head inputs (10-program training set, held-out test)}
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Block & Head MAPE (before / now) & STOP + prior, gamma 2 (before / now) & Activity (before / now) & Decision \\
+\midrule
+\code{core}   & 18.9\% / \textbf{16.2\%} & 20.2\% / \textbf{18.7\%} & 78.7\% / 80.0\% & Kept (\code{core\_std}) \\
+\code{muldiv} & 16.3\% / 16.2\% & 15.2\% / 15.4\% & 94.5\% / 94.7\% & No gain; discarded \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item Standardizing the token-count inputs (statistics from the training split only) gives a
+        small, consistent gain on \code{core}, and no measurable change on \code{muldiv}.
+  \item The gain is within the noise the earlier results showed, so it is a candidate, not a
+        settled improvement.
+\end{itemize}
+
+\subsection{Where we are}
+\begin{itemize}
+  \item Best \code{core} length MAPE on held-out: 20.2\% (token-count head with STOP prior, gamma 2 chosen on validation), against a target of 10\%.
+  \item The canonical 27.0\% and 31.6\% numbers were produced with the old
+        instruction alignment and cannot be reproduced on the current dataset.
+        Reproducing the baseline on the current pipeline is still open.
+  \item Open question: is the gap caused by the training programs (too few,
+        too short, not diverse enough for the long windows), by the model
+        (a 2-layer LSTM counting to 100+ steps), or by the labels?
+\end{itemize}
+
+% ============================================================
+\section{Integration: PACE $\to$ SCOPE, End to End}
+% ============================================================
+
+Every number reported so far measured one piece in isolation: PACE's own length/activity
+accuracy, or SCOPE's power-model accuracy given the \emph{true} RTL activity. The paper's
+actual claim (Fig.~1a/7) is the full chain: PACE predicts activity from the instruction trace
+alone (no RTL simulation), and SCOPE's power model converts that into a power estimate. This
+section chains them for real and measures the combined error.
+
+\subsection{What was missing, and the fix}
+\code{scripts/run\_scope.py} only ever saved which proxies were selected and the accuracy
+metrics -- not the fitted regression itself, so there was nothing to apply to new activity
+data. Fixed by persisting the coefficients, intercept, and ordered feature names per block
+(\code{data/scope\_results/model\_<labels\_root>\_<block>.npz}), and re-running it once
+(reproduced the existing 3.38\%/5.57\% held-out numbers exactly, confirming it's
+deterministic).
+
+\subsection{Method}
+For each held-out window (\code{bitops}, \code{muldiv\_mix}, never used in training either
+model): PACE (\code{core\_std}, STOP prior $\gamma=2$) predicts the activity trace for
+\code{core}'s 8 base signals. Each of SCOPE's 9 selected \code{core} features is either one of
+these signals directly, or its temporal transform (AND with the previous predicted cycle) --
+\code{core} needed 0 proxies from other blocks, so one PACE model covers everything SCOPE's
+\code{core} power model needs. The reconstructed features feed SCOPE's real coefficients to
+get predicted power. Evaluation is per-window, truncated to
+$n=\min(\mathrm{predicted\ length}, \mathrm{true\ length})$ -- the same convention PACE's own
+accuracy numbers already use -- not stitched across windows (see below for why).
+
+\code{muldiv}'s power model needs 6 proxies borrowed from \code{core}, so it needs two PACE
+models' outputs combined, run on the same windows -- done separately below
+(\code{scripts/integrate\_pace\_scope\_muldiv.py}), after verifying \code{core\_test} and
+\code{muldiv\_test} windows align 1:1 by index (same benchmark, same cycle range, all 632
+held-out windows -- both were built from the same Spike trace with the same window stride,
+just different target columns).
+
+\subsection{Result: \code{core}}
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+ & Power MAPE \\
+\midrule
+PACE-predicted activity $\to$ SCOPE (end to end) & \textbf{10.27\%} \\
+\quad\code{bitops} & 12.93\% \\
+\quad\code{muldiv\_mix} & 7.13\% \\
+True RTL activity $\to$ SCOPE (sanity baseline, same windowing) & 3.70\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The sanity baseline (3.70\%) is close to SCOPE's own previously reported held-out MAPE
+(3.38\%, computed over the full continuous trace rather than windowed) -- confirms the
+integration code reconstructs features correctly, independent of PACE. The gap between
+10.27\% and 3.70\% is the real, measured cost of replacing RTL simulation with PACE. The
+paper claims under 7\% end-to-end error; this pilot is at 10.27\%, which is consistent with
+every other number in this document: PACE's length error is still the dominant source of
+error, and it now has a direct, measured effect on the number product teams would actually
+look at (power), not just an activity-prediction metric.
+
+\subsection{Result: \code{muldiv} -- two PACE models combined}
+\begin{center}
+\begin{tabular}{@{}lr@{}}
+\toprule
+ & Power MAPE \\
+\midrule
+PACE(core)+PACE(muldiv) $\to$ SCOPE (end to end) & \textbf{7.94\%} \\
+\quad\code{bitops} & 9.29\% \\
+\quad\code{muldiv\_mix} & 6.33\% \\
+True RTL activity $\to$ SCOPE (sanity baseline, same windowing) & 5.83\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\code{muldiv\_tok} (the model used here) predates the standardized-features change, so its
+checkpoint has no \code{feat\_mean}/\code{feat\_std} buffers; loaded with \code{strict=False},
+which leaves those buffers at their defaults (mean 0, std 1) -- an identity transform, exactly
+reproducing how that model actually trained, not a workaround.
+
+\textbf{The counter-intuitive part, stated plainly:} \code{muldiv}'s end-to-end power error
+(7.94\%) is \emph{better} than \code{core}'s (10.27\%), even though Section~9's corrected
+Table~VI shows \code{muldiv}'s raw activity-prediction accuracy is \emph{below} a trivial
+all-zero baseline. The explanation is that these are different metrics measuring different
+things: activity accuracy is bit-level and treats every cycle equally, while power MAPE is
+weighted by SCOPE's fitted coefficients and by how much of \code{muldiv}'s power is leakage
+(a large, activity-independent fraction, since multiply/divide logic is idle most cycles --
+same reason its activity is sparse to begin with). A model that leans toward predicting "no
+activity" can still track power reasonably well when the true signal is also mostly
+inactive and leakage dominates the baseline. This doesn't rescue the activity-accuracy
+number -- that correction stands -- but it does mean the downstream, user-facing metric
+(power) isn't as broken as the upstream one looked.
+
+\subsection{The stitching question, answered directly}
+Feeding windows one after another into a continuous power trace (as a real inference
+deployment would) accumulates PACE's per-window length error. Measured directly:
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Benchmark & Stitched power MAPE & Length drift (predicted vs.\ true) \\
+\midrule
+\code{bitops}      & 13.2\% & $-2.0\%$ \\
+\code{muldiv\_mix} & 7.8\%  & $-30.2\%$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\code{bitops} stitches cleanly -- its windows are mostly in PACE's reliable 41--80-cycle range
+(Section 9's length-bucket breakdown), so errors partly cancel. \code{muldiv\_mix} drifts
+badly: it has many 81+-cycle windows, exactly where PACE under-predicts length, and those
+errors compound in one direction instead of canceling. This is a real, concrete deployment
+limit worth stating plainly: at the current accuracy, PACE supports per-window re-synced use
+(reset to the true cycle boundary periodically), not unsupervised long-trace stitching. That
+is itself a useful, specific finding, not just a caveat -- it tells you exactly what
+``finish PACE'' would need to mean before long-trace deployment is viable: get long-window
+length MAPE low enough that errors stop compounding in one direction.
+
+\subsection{What's in the repo}
+\begin{itemize}
+  \item \code{data/scope\_results/model\_<labels\_root>\_<block>.npz} -- fitted SCOPE models.
+  \item \code{scripts/integrate\_pace\_scope.py} -- the \code{core} chain, the per-window
+        evaluation, and \code{--stitch} for the whole-program number.
+  \item \code{scripts/integrate\_pace\_scope\_muldiv.py} -- the \code{muldiv} chain, combining
+        \code{core}'s and \code{muldiv}'s PACE models on the same aligned windows.
+\end{itemize}
+
+% ============================================================
+\section{RECALL: Active-Learning Configuration Selection}
+% ============================================================
+
+PACE work is paused here (best so far: Section 9's results) to implement the paper's third
+component. This section is self-contained.
+
+\subsection{What RECALL solves}
+A configurable IP block has a design space of parameter combinations. Training a separate
+power model per configuration does not scale: each one needs its own RTL simulation and
+power-model evaluation. RECALL (paper Sec.~III-C) instead trains one unified model that
+generalizes across the space, using pool-based active learning to pick a small, informative
+subset of configurations to actually simulate and label.
+
+\subsection{Pilot scope, stated up front}
+PicoRV32 has no cache or memory-system parameters to sweep, but it does have real
+microarchitecture parameters (Verilog \code{parameter}s on the core itself) that change its
+internal structure without changing instruction-set behavior. The pilot uses four, each
+binary, giving $2^4 = 16$ configurations:
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Parameter & What it changes \\
+\midrule
+\code{BARREL\_SHIFTER} & single-cycle barrel shifter vs.\ serial shift-by-1 \\
+\code{TWO\_CYCLE\_ALU} & one-cycle vs.\ two-cycle ALU operations \\
+\code{ENABLE\_FAST\_MUL} & fast multiplier vs.\ iterative shift-add multiply \\
+\code{ENABLE\_REGS\_DUALPORT} & dual-port vs.\ single-port register file read \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This is smaller than the paper's 126--144-configuration spaces, and the pilot's ``unified
+power model'' is a single scalar per configuration (mean Milestone-A power over a fixed
+4-benchmark suite: \code{arith}, \code{branchy}, \code{memstride}, \code{divheavy}), not the
+paper's full per-cycle model merging features across configurations. The active-learning
+algorithm itself -- medoid-seeded pool, a Gaussian-process surrogate, and the diversity
+$\times$ uncertainty acquisition function $U(\mathbf{c}) = D(\mathbf{c})S(\mathbf{c})$ (paper
+Sec.~III-C.1) -- is implemented as described, not simplified.
+
+\subsection{Pipeline}
+\begin{enumerate}
+  \item \code{rtl/sim/top.v} now exposes the four parameters (defaults unchanged from every
+        prior hardcoded value, so SCOPE/PACE builds are unaffected unless overridden).
+  \item For each of the 16 configurations: build a separate Verilator model with
+        \code{-GPARAM=value} overrides, run the 4-benchmark suite (reusing already-compiled
+        \code{.hex} files), extract SCOPE features, and generate Milestone-A power labels.
+        This is real ground truth for all 16 -- needed to measure error on the configurations
+        RECALL does \emph{not} select, exactly as the paper's own evaluation needs a labeled
+        pool to measure against (\code{scripts/recall\_active\_learning.py}'s docstring).
+  \item Run RECALL's selection algorithm (medoid seed, then repeatedly: fit a GP on the
+        labeled configs, score the rest by diversity $\times$ GP uncertainty, label the best).
+  \item Evaluate: train the GP on the $K$ selected configs, measure MAPE on the $16-K$
+        unseen ones, for $K = 2 \ldots 12$.
+\end{enumerate}
+
+\subsection{Result: \code{muldiv}}
+\code{ENABLE\_FAST\_MUL} genuinely restructures the multiply unit (807 vs.\ 1,223 signal bits
+between settings), so \code{muldiv}'s power varies a real 70\% across the pool (88--151,
+Milestone-A units). RECALL clearly beats random sampling:
+
+\begin{center}
+\begin{tabular}{@{}rrr@{}}
+\toprule
+K (labeled configs) & RECALL MAPE & Random MAPE (mean of 30 draws) \\
+\midrule
+6  & 25.8\% & 20.6\% \\
+7  & 7.4\%  & 11.3\% \\
+8  & 1.2\%  & 8.3\% \\
+9  & 0.8\%  & 4.1\% \\
+10 & 0.7\%  & 2.4\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Random is briefly competitive at $K=6$ (small-pool noise -- only 16 configs total, 4 held
+back), but RECALL converges faster and reaches under 1\% error two labels before random does.
+See \code{docs/recall\_results\_muldiv.png} for the full curve and the ablation, and
+\code{docs/recall\_paper\_comparison.png} for the direct paper-numbers comparison: the
+paper's own text (Sec.~IV-E) reports reaching under 10\% error with 14 labeled configs
+(Rocket+Gemmini, out of 126) or 10 (Shakti C-class, out of 144); our \code{muldiv} reaches it
+at 7 (out of 16). The absolute count being lower is expected, not a win -- our design space
+is an order of magnitude smaller, so it needs proportionally fewer labels regardless of how
+good the selection strategy is. The chart states this directly rather than implying we beat
+the paper.
+
+\subsection{Result: \code{core} -- inconclusive, and why}
+\code{core}'s power only spans 496--534 across all 16 configs (7.6\%). These four parameters
+barely change \code{core}'s own wire count, and leakage (which does not depend on activity)
+is about 80\% of the modeled power there. Every strategy, including random, lands within 1--2\%
+error almost immediately -- not because RECALL is doing something clever, but because the
+target function is nearly flat for this block with these parameters. This is reported as a
+pilot limitation, not a result: \code{core} needs parameters that actually move its power
+(for example, exposing \code{ENABLE\_REGS\_16\_31} or a synthetic cache-like parameter) before
+its RECALL curve means anything.
+
+\subsection{Ablation: diversity vs.\ uncertainty}
+Diversity-only tracks full RECALL almost exactly (the two lines overlap in the ablation
+panel). In a 4-dimensional binary hypercube with only 16 points, the diversity term usually
+has the largest spread between candidates, so it dominates the product most of the time.
+Uncertainty-only is a genuinely different, and sometimes better, strategy early on
+(K=4--6: 19--20\% vs.\ RECALL's 24--26\%), converging to the same place by K=9. This is an
+honest ablation result, not the paper's own reported ordering, and it is a direct consequence
+of the small, discrete, low-dimensional config space -- worth re-checking if the space is
+ever extended to more, or more continuous, parameters.
+
+\subsection{What's in the repo}
+\begin{itemize}
+  \item \code{rtl/sim/top.v} -- parameterized testbench (see above).
+  \item \code{data/recall/<config\_id>/<bench>/} -- SCOPE features per (config, benchmark).
+  \item \code{data/recall\_labels/<config\_id>/<bench>/power\_\{core,muldiv\}.npy} -- Milestone-A
+        labels per config.
+  \item \code{scripts/recall\_active\_learning.py} -- the algorithm, ablations, and evaluation;
+        writes \code{data/recall\_results\_<block>.json}.
+  \item \code{scripts/plot\_recall\_results.py} -- builds \code{docs/recall\_results\_<block>.png}.
+  \item \code{scripts/plot\_recall\_paper\_comparison.py} -- builds \code{docs/recall\_paper\_comparison.png}.
+\end{itemize}
+
+\subsection{Next steps}
+\begin{enumerate}
+  \item Find or add a parameter that actually moves \code{core}'s power, so its curve is
+        meaningful (not just low-error-by-construction).
+  \item Replace the scalar-per-config GP with the paper's real unified model: per-cycle
+        features merged across the $K$ selected configs' own microbenchmark traces,
+        config-parameter features, and config-invariant features (paper Sec.~III-A),
+        trained once and evaluated per-cycle on unseen configs -- the actual Fig.~8 comparison.
+  \item If the above works, extend the config space past 4 binary parameters toward the
+        paper's scale, and re-run the diversity/uncertainty ablation to see whether the
+        near-tie seen here was a small-space artifact.
+\end{enumerate}
+
+% ============================================================
+\section{Attention: Tried, Did Not Help at This Data Scale}
+% ============================================================
+
+Raised by the mentor reviewing this project: the paper's own Limitations and Future Work
+(Sec.~V) lists ``transformer-based architectures for PACE to better capture long-range
+dependencies in complex blocks'' as a direction they didn't pursue. Worth testing directly
+rather than speculating about it.
+
+\subsection{What was built, and why this version specifically}
+Not a full Transformer. The diagnosed failure (Section 9: PACE under-predicts windows over 80
+cycles, \emph{even on training data of that length}, ruling out memorization) has the exact
+signature of a fixed-size bottleneck: the LSTM encoder compresses the whole window into one
+context vector, handed to the decoder once. Standard (Luong-style) attention lets the decoder
+look back at every encoder timestep instead of only that one compressed summary -- a small,
+targeted fix aimed at this specific bottleneck, not a architecture swap. Implemented as an
+opt-in flag (\code{PACESeq2Seq(..., use\_attention=True)}, \code{pace\_model.py}) so existing
+checkpoints keep loading unchanged. Added parameters: 27,744 (an 11\% increase over the
+250,377-parameter baseline) -- deliberately small, given the known risk below.
+
+\subsection{Result (\code{core}, same 10-program protocol as \code{core\_std})}
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & Without attention (\code{core\_std}) & With attention \\
+\midrule
+Head length MAPE (held-out) & 16.22\% & 19.28\% (worse) \\
+Activity accuracy (held-out) & 79.95\% & 76.83\% (worse) \\
+Best epoch & -- & 3 of 18, train loss 1.56 (barely trained) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Worse on both metrics, not just length -- attention hurt the activity decoding it was
+supposed to leave alone or improve. The validation curve shows why: with attention, the best
+checkpoint is epoch 3, and every epoch after that gets worse (val length MAPE climbs from
+16.8\% at epoch 3 past 30\% by epoch 12, never recovering). This is exactly the risk flagged
+before building it: attention adds expressiveness with no recurrent inductive bias, and on
+~3,249 training windows it overfits much faster than the plain LSTM did. Weights deleted
+(discarded, per this project's standing practice for non-improving runs); this section is the
+record of the attempt.
+
+\subsection{What this does and doesn't settle}
+\begin{itemize}
+  \item \textbf{Settled:} a straightforward attention addition, at this training-data scale
+        (~3-4k windows per block), does not help -- it overfits before it can exploit the
+        extra access to encoder states. A full Transformer (more parameters, still no
+        recurrent bias) would very likely be worse for the same reason, more so.
+  \item \textbf{Not settled:} whether attention would help \emph{with more training data}
+        (a direct test of the data-scale hypothesis, not the architecture hypothesis), or
+        with stronger regularization specifically on the attention/combine layers (not yet
+        tried -- current dropout is already 0.5 and didn't prevent this).
+  \item \textbf{For the mentor conversation:} the honest answer is ``tried it, it's the right
+        idea for the diagnosed bottleneck, but our training set is too small for it to pay off
+        yet -- the paper's own training data (full RISC-V ISA test and benchmark suites) is
+        far larger than our 14 hand-written microbenchmarks, which is likely exactly why they
+        could consider a transformer and we couldn't yet.''
+\end{itemize}
+
+\end{document}

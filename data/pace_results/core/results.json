@@ -10,12 +10,13 @@
     "top.cpu.launch_next_insn",
     "top.cpu.mem_xfer"
   ],
-  "n_train": 2342,
-  "n_val": 413,
+  "n_train": 3675,
+  "n_val": 648,
   "n_test": 632,
-  "best_val_loss": 0.6369061240783105,
-  "train_length_mape": 23.365275896729674,
-  "train_activity_accuracy": 0.7035882259063856,
-  "test_length_mape": 36.463038826956996,
-  "test_activity_accuracy": 0.788681506849315
+  "best_val_loss": 0.964892253989265,
+  "best_val_length_mape": 22.46590149113521,
+  "train_length_mape": 21.875606308258202,
+  "train_activity_accuracy": 0.7169876768115405,
+  "test_length_mape": 27.01639536260689,
+  "test_activity_accuracy": 0.8014317560574294
 }

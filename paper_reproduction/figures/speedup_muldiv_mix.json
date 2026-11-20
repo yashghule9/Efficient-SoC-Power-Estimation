@@ -1,0 +1,13 @@
+{
+  "bench": "muldiv_mix",
+  "rtl_sim_s": 1.5710890293121338,
+  "feature_extract_s": 15.201721668243408,
+  "scope_eval_s": 0.009427070617675781,
+  "rtl_total_s": 16.782237768173218,
+  "n_cycles": 32101,
+  "device": "cuda",
+  "n_windows": 290,
+  "pace_inference_s": 0.1649641990661621,
+  "pace_total_s": 0.1743912696838379,
+  "speedup": 96.2332449244651
+}

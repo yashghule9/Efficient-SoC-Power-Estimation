@@ -1,0 +1,24 @@
+{
+  "block": "core",
+  "target_bases": [
+    "top.cpu.count_cycle[0]",
+    "top.cpu.dbg_ascii_state[33]",
+    "top.cpu.dbg_mem_valid",
+    "top.cpu.decoder_trigger",
+    "top.cpu.decoder_trigger_q",
+    "top.cpu.last_mem_valid",
+    "top.cpu.launch_next_insn",
+    "top.cpu.mem_xfer"
+  ],
+  "n_train": 3249,
+  "n_val": 1074,
+  "n_test": 632,
+  "best_val_loss": 3.501472739612355,
+  "best_val_length_mape": 26.603080820770902,
+  "train_length_mape": 30.166119606570643,
+  "train_activity_accuracy": 0.6841450035330433,
+  "test_length_mape": 45.03576750445663,
+  "test_activity_accuracy": 0.7699531403522032,
+  "test_head_length_mape": 28.70463407097737,
+  "train_head_length_mape": 16.55431351958158
+}

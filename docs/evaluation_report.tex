@@ -1,0 +1,698 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{graphicx}
+\usepackage{longtable}
+
+\hypersetup{colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\good}[1]{\textcolor{teal!70!black}{\textbf{#1}}}
+\newcommand{\bad}[1]{\textcolor{red!60!black}{\textbf{#1}}}
+\newcommand{\warn}[1]{\textcolor{orange!70!black}{\textbf{#1}}}
+
+\title{\textbf{Efficient SoC Power Estimation With Machine Learning}\\
+\Large A Reproduction and Extension Study\\[0.3em]
+\large Evaluation Report}
+\author{Yash Ghule}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{Executive Summary}
+% ============================================================
+
+This project reproduces \emph{Efficient SoC Power Estimation With Machine Learning}
+(Pandit, Dey, Raghunathan, IEEE Transactions on VLSI Systems, Vol.\ 34, No.\ 4, April 2026),
+a framework called \textbf{ML-Power} with three components -- \textbf{SCOPE} (power-proxy
+selection), \textbf{PACE} (ML-based activity prediction from instruction traces), and
+\textbf{RECALL} (active-learning configuration selection) -- plus a fourth piece we built
+ourselves: \textbf{Integration}, chaining PACE's predictions into SCOPE's power model to
+measure the paper's actual end-to-end claim directly.
+
+\textbf{Scope.} Everything here runs on PicoRV32, a small open-source RISC-V core, using free
+tools (Verilator, Icarus, Yosys, the open SkyWater sky130 PDK, Spike) in place of the paper's
+commercial flow (Synopsys VCS/Spyglass, FreePDK45/12lp+). This is a pilot reproduction, not a
+claim of matching the paper's own hardware targets (Shakti C-class, Rocket+Gemmini, ARM
+SSE-300).
+
+\textbf{Headline results} (all measured, not estimated; held-out test = \code{bitops},
+\code{muldiv\_mix}, never used in any training):
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrp{5.1cm}@{}}
+\toprule
+Metric & Ours & Paper & Verdict \\
+\midrule
+SCOPE power MAPE (\code{core}) & 3.38\% & 3.18\% & \good{Real, within 0.2 pts} \\
+SCOPE power MAPE (\code{muldiv}) & 5.57\% & 3.18\% & Worse, weaker block R\textsuperscript{2} \\
+PACE activity accuracy (\code{core}) & 79.95\% & 84.7\% (mean) & \good{Real, beats 66.69\% baseline} \\
+PACE activity accuracy (\code{muldiv}) & 94.52\% & 84.7\% (mean) & \bad{Invalid, below its own 95.06\% baseline} \\
+PACE length MAPE (both blocks) & 15--19\% & 1.7\% & Large, understood, unresolved gap \\
+End-to-end power MAPE (\code{core}) & 10.27\% & $<$7\% & Real gap, directly measured \\
+End-to-end power MAPE (\code{muldiv}) & 7.94\% & $<$7\% & \good{Closest to paper, despite \#4} \\
+Measured inference speedup & 96--118x & 270--350x & \good{Same order of magnitude} \\
+RECALL vs.\ random (\code{muldiv}) & 1.2\% at K=8 & -- & \good{Mechanism reproduced} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{The single most important fact in this report:} one number that looked like a result
+-- \code{muldiv}'s 94.52\% PACE activity accuracy -- was found, on checking against a trivial
+all-zero baseline (95.06\%), to not be a real result at all. This is documented in full in
+Section~8.2 and corrected everywhere it appears. Reporting this is more important than hiding
+it, and it is the strongest evidence in this project that the numbers were actually checked,
+not just collected.
+
+% ============================================================
+\section{Problem Statement}
+% ============================================================
+
+RTL power estimation is accurate but slow: it requires full RTL simulation of a workload
+followed by gate-level power-tool evaluation, both of which scale poorly with design size and
+workload length. This becomes prohibitive for SoCs with configurable IP blocks, where every
+parameter combination needs its own simulation.
+
+ML-Power attacks both bottlenecks with three learned components:
+\begin{enumerate}
+  \item \textbf{SCOPE} selects a small set of \emph{power proxies} per block (signals whose
+        switching activity predicts that block's power) and fits a linear power model on them,
+        using an MCP-regularized regression that naturally shares proxies across correlated
+        blocks.
+  \item \textbf{PACE} replaces RTL simulation at inference time: a seq2seq model reads a
+        transaction-level (instruction) trace and predicts the cycle-by-cycle activity of the
+        selected proxies directly, with no RTL simulation needed.
+  \item \textbf{RECALL} extends this to configurable IP blocks: a pool-based active-learning
+        loop selects a small, informative subset of configurations to actually simulate and
+        label, then trains one power model that generalizes across the whole configuration
+        space.
+\end{enumerate}
+
+This project's goal was to reproduce all three components faithfully on an accessible pilot
+design, measure every claim directly (not approximate it), and chain the pieces together to
+test the paper's actual end-to-end claim -- something the paper's own component-by-component
+tables do not directly show.
+
+% ============================================================
+\section{Background: How Each Component Works}
+% ============================================================
+
+\subsection{SCOPE: Proxy Selection and Power Model (Algorithm 1)}
+For a block with $R_B$ signal bits over $C$ simulated cycles, SCOPE builds a $C \times 2R_B$
+feature matrix: each bit's transition (did it toggle this cycle) and its \emph{temporal}
+feature (transition AND'd with the previous cycle's transition). An MCP (Minimax Concave
+Penalty) L1-regularized regression selects a sparse subset of these features -- the power
+proxies -- and fits their weights against ground-truth power labels. Blocks are trained in
+decreasing order of their power correlation with other blocks, and each block's regression can
+reuse proxies already selected for earlier (more correlated) blocks, reducing the total number
+of distinct signals the whole design needs to monitor.
+
+\subsection{PACE: Activity Prediction (Fig. 3 of the paper)}
+A transaction-level trace (here, Spike's instruction trace) is tokenized: each instruction
+becomes a sequence of tokens (opcode, registers, immediate digits), grouped into windows of
+$N_w{=}10$ transactions. An LSTM encoder compresses each window into a context vector; an LSTM
+decoder consumes that context autoregressively, producing one row of (proxy activity bits,
+STOP bit) per cycle until it emits STOP. The predicted STOP position gives the window's
+predicted length; thresholding the activity bits at 0.5 gives the predicted activity trace.
+
+\subsection{RECALL: Active-Learning Configuration Selection (Sec. III-C of the paper)}
+For a configurable design, RECALL maintains a pool of valid configurations and a labeled
+subset (initially just a medoid-selected seed). It repeatedly: fits a Gaussian Process
+surrogate on the labeled configurations' power, scores every unlabeled configuration by
+\emph{diversity} (distance from anything already labeled, in configuration-parameter space)
+times \emph{uncertainty} (the GP's predictive standard deviation), and labels the top-scoring
+candidate. This targets configurations that are both unlike what's already known and poorly
+predicted, converging to a representative subset far faster than random sampling.
+
+\subsection{Integration (our own addition, not a named paper component)}
+The paper's real claim is the composition: PACE's predicted activity, fed into SCOPE's fitted
+power model, should approximate the power RTL simulation plus SCOPE would have given, at a
+fraction of the cost. We built this chain explicitly and measured it, rather than inferring it
+from PACE's and SCOPE's separately reported numbers.
+
+% ============================================================
+\section{System Architecture}
+% ============================================================
+
+\subsection{End-to-End Pipeline}
+\begin{center}
+\begin{tabular}{@{}p{3.3cm}p{10.5cm}@{}}
+\toprule
+Stage & What happens \\
+\midrule
+1. RTL simulation & Verilator simulates PicoRV32 running a microbenchmark; dumps a VCD
+                     activity trace. (Training-time only -- not needed at PACE inference time.) \\
+2. Feature extraction & \code{extract\_features.py} turns the VCD into a per-block
+                         $C \times 2R_B$ bit-transition matrix. \\
+3. Power labeling & Two independent sources: Milestone A (deterministic synthetic per-bit
+                     weights) and Milestone B (real sky130 cell capacitance/leakage from
+                     Yosys synthesis). SCOPE and Integration results use Milestone B. \\
+4. SCOPE & \code{run\_scope.py}: Algorithm 1 -- correlation ordering, MCP regression,
+            proxy selection, persisted fitted coefficients. \\
+5. Transaction trace & Spike (riscv-isa-sim) runs the same benchmark; records the dynamic
+                        instruction stream. \\
+6. Instruction alignment & Maps each Spike instruction to the RTL cycle it issued on
+                            (via PicoRV32's own \code{launch\_next\_insn} signal). \\
+7. PACE dataset & Tokenized windows of $N_w{=}10$ instructions, paired with their aligned
+                   proxy-activity target. \\
+8. PACE training & LSTM encoder-decoder, binned length classifier, decode-time STOP prior. \\
+9. Integration (inference) & PACE predicts activity from the trace alone (no RTL); SCOPE's
+                              fitted coefficients convert it to a power estimate. \\
+10. RECALL (configurable designs) & Active-learning loop selects which of a pool of RTL
+                                      configurations to actually simulate and label. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The Paper's Own Architecture Diagrams}
+For reference, the framework diagrams from the original paper -- these describe the same
+three-component architecture (SCOPE, PACE, RECALL) that the pipeline table above implements on
+PicoRV32 instead of the paper's own SoCs.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.92\linewidth]{paper_figures/fig1_paper.png}
+\caption{Paper's Fig.\ 1: (a) ML-Power framework overview -- traditional RTL-simulation flow vs.\
+PACE+SCOPE; (b) the framework's claimed $\sim$300x inference-time speedup; (c) the training
+flow, including RECALL for configurable IP blocks.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.92\linewidth]{paper_figures/fig2_paper.png}
+\caption{Paper's Fig.\ 2: SCOPE methodology -- power model training (top) feeds block-wise
+datasets through correlation-ordered MCP regression, and power inference (bottom) applies the
+trained block-wise models to a long-running workload via PACE's predicted activity.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{paper_figures/fig3_paper.png}
+\caption{Paper's Fig.\ 3: PACE's LSTM encoder--decoder. A tokenized transaction window is
+encoded into a context vector; the decoder autoregressively emits one (power-proxy activity,
+STOP bit) row per clock cycle until STOP.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.75\linewidth]{paper_figures/fig4_paper.png}
+\caption{Paper's Fig.\ 4: RECALL's active-learning acquisition -- (left) diversity-weighted
+selection in configuration-parameter space, (right) the GP's predictive uncertainty over power
+for unlabeled configurations.}
+\end{figure}
+
+\clearpage
+\subsection{Design Under Test}
+PicoRV32 (RV32IM), partitioned into two real (not artificial) blocks: \code{core} (fetch,
+decode, ALU, register file, load/store -- everything except multiply/divide) and
+\code{muldiv} (the \code{pcpi\_mul}/\code{pcpi\_div} co-processor sub-modules, which PicoRV32
+instantiates separately). \code{muldiv}'s SCOPE power model borrows 6 proxies from
+\code{core}, so Integration for \code{muldiv} requires combining two PACE models' outputs on
+the same windows.
+
+\subsection{Microbenchmarks}
+14 hand-written C programs: the original 6 SCOPE-training benchmarks (\code{arith},
+\code{branchy}, \code{memstride}, \code{callheavy}, \code{smoke}, \code{divheavy}), 4 added to
+cover feature gaps (\code{byteops}, \code{sort}, \code{vecdot}, \code{matrix}), and 4 added
+specifically for call-heavy control flow (\code{calltree}, \code{fnptr}, \code{ackermann},
+\code{hanoi}) after leave-one-out evaluation showed that was the worst-generalizing case. Two
+benchmarks (\code{bitops}, \code{muldiv\_mix}) are held out from all training, for every
+component, throughout the entire project.
+
+% ============================================================
+\section{SCOPE Results}
+% ============================================================
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Block & Own proxies & Reused & Held-out R\textsuperscript{2} & Held-out MAPE \\
+\midrule
+\code{core}   & 9 & 0 & 0.7935 & 3.38\% \\
+\code{muldiv} & 7 & 6 (from \code{core}) & 0.2850 & 5.57\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{scope_results.png}
+\caption{Held-out SCOPE results: R\textsuperscript{2}/MAPE, train vs.\ held-out, synthetic vs.\
+sky130-grounded power labels.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.7\linewidth]{paper_figures/fig5_paper.png}
+\caption{Paper's Fig.\ 5, for reference: accuracy vs.\ training time for SCOPE against
+DEEP/APOLLO* on the paper's own three SoCs. Not reproduced numerically here (no DEEP/APOLLO*
+implementation) -- shown so our SCOPE numbers above can be read against the paper's own
+error/time scale.}
+\end{figure}
+
+\textbf{Block-ordering ablation} (our own version of the paper's Table V, run directly, not
+estimated): reversing the training order (\code{muldiv} before \code{core}, so \code{muldiv}
+can no longer borrow \code{core}'s proxies) makes \code{muldiv} measurably worse -- MAPE
+5.57\%$\to$7.33\%, R\textsuperscript{2} 0.285$\to$0.119 -- while \code{core} barely moves
+(3.38\%$\to$3.58\%, since it had 0 reused proxies either way). Same qualitative direction as
+the paper's own ablation (3.18\%$\to$4.66\% on Shakti C-class).
+
+% ============================================================
+\section{PACE Results}
+% ============================================================
+
+\subsection{Headline Numbers}
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Block & Length MAPE (STOP + prior, $\gamma{=}2$) & Activity accuracy & All-zero baseline \\
+\midrule
+\code{core}   & 18.68\% & 79.95\% & 66.69\% (\good{real, +13.3 pts}) \\
+\code{muldiv} & 15.24\% & 94.52\% & 95.06\% (\bad{invalid, $-$0.5 pts}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The Baseline Correction (most important finding in this section)}
+Activity accuracy counts correctly-predicted bits. \code{muldiv}'s selected proxies (internal
+multiplier/divider registers) are active only about 4.8\% of cycles -- they only toggle while
+a MUL/DIV instruction actually executes. A model that \emph{always} predicts ``no activity''
+scores 95.06\% on this held-out set, higher than our trained model's 94.52\%. \textbf{The
+\code{muldiv} activity number is not evidence PACE learned anything there.} \code{core}'s
+number survives the identical check (66.69\% baseline vs.\ 79.95\% achieved) and is the one
+real activity-prediction result in this project.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig6_analog_pace_core.png}
+\caption{Our own version of the paper's Fig.\ 6, built from real held-out predictions (not the
+paper's own data): length scatter, activity error vs.\ length, per-proxy error vs.\ SCOPE
+weight, and a ground-truth-vs-predicted activity heatmap for one window. Panel (c) shows a
+second honest finding: the proxies with the \emph{highest} power-model weight
+(\code{mem\_xfer}, \code{last\_mem\_valid}) are not PACE's best-predicted ones.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{pace_paper_comparison.png}
+\caption{PACE vs.\ the paper's published numbers. Not apples-to-apples (different chip, far
+more training data on the paper's side) -- shown to see where the pilot tracks the paper and
+where it doesn't.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{paper_figures/fig6_paper.png}
+\caption{Paper's own Fig.\ 6, for direct visual comparison with Fig.~2 above: (a) predicted vs.\
+actual sequence length, (b) power/activity error vs.\ sequence length, (c) activity error vs.\
+proxy weight, (d) ground-truth vs.\ predicted activity heatmap. Same four-panel layout as our
+reproduction, on the paper's own (much larger) SoCs.}
+\end{figure}
+
+\subsection{Root Cause of the Length-MAPE Gap}
+Diagnosed directly, not just measured: error concentrates on windows over 80 cycles
+(71\% of \code{core}'s total error, 61\% of \code{muldiv}'s), with a systematic
+under-prediction bias (about $-40$ cycles on \code{core}, $-53$ on \code{muldiv}). Critically,
+this holds even on \emph{training} windows of that length -- ruling out both memorization and
+a simple train/test distribution gap. A linear ridge regression on token counts alone predicts
+length nearly as well as the full LSTM in a leave-one-program-out evaluation (Section~9), which
+says the bottleneck is how the sequence model uses the available information, not whether the
+information exists in the trace.
+
+% ============================================================
+\section{Integration: PACE $\to$ SCOPE, End to End}
+% ============================================================
+
+This is the paper's actual headline claim, measured directly for the first time in this
+project: skip RTL simulation, use PACE's predicted activity, and check whether SCOPE's power
+model still gives a usable answer.
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & \code{core} & \code{muldiv} (two PACE models combined) \\
+\midrule
+PACE $\to$ SCOPE power MAPE & \textbf{10.27\%} & \textbf{7.94\%} \\
+\quad \code{bitops} & 12.93\% & 9.29\% \\
+\quad \code{muldiv\_mix} & 7.13\% & 6.33\% \\
+Sanity baseline (true activity, same windowing) & 3.70\% & 5.83\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The sanity baseline (SCOPE's own model fed \emph{true} activity, same evaluation code) lands
+close to SCOPE's independently reported 3.38\%, confirming the integration code is correct,
+independent of PACE. The gap between that baseline and the PACE-driven number is the real,
+measured cost of replacing RTL simulation with PACE.
+
+\code{muldiv}'s power error (7.94\%) being \emph{lower} than \code{core}'s (10.27\%), despite
+\code{muldiv}'s activity accuracy being invalid, is a genuinely interesting result: power MAPE
+is weighted by SCOPE's fitted coefficients and by leakage (a large, activity-independent share
+of \code{muldiv}'s power, since the multiply/divide unit is idle most cycles -- the same reason
+its activity is sparse). A model biased toward ``no activity'' can still track power reasonably
+when the true signal is mostly inactive too. Activity accuracy and power accuracy are different
+metrics here, and they diverge.
+
+\textbf{Stitching (deployment realism check):} feeding windows end-to-end into one continuous
+trace, as real deployment would, accumulates PACE's per-window length error. \code{bitops}
+stitches cleanly (13.2\% MAPE, only 2.0\% length drift over the whole program) because its
+windows sit mostly in PACE's reliable 41--80-cycle range. \code{muldiv\_mix} drifts badly
+(30.2\% length drift) because it has many 81+-cycle windows, exactly where PACE under-predicts.
+\textbf{Practical conclusion:} at current accuracy, PACE supports per-window re-synced
+deployment, not unsupervised long-trace stitching.
+
+\textbf{Measured speedup} (real wall-clock time, not estimated -- see Fig.~\ref{fig:speedup}):
+96--118x, after fixing a real measurement bug (the first, unbatched measurement showed
+0.7--0.8x, i.e.\ PACE appeared \emph{slower} than RTL simulation, because 342 separate forward
+calls paid Python/CUDA launch overhead each time; batching all windows into one call fixed
+it). Also discovered: our own \code{extract\_features.py} (pure-Python VCD parsing), not
+Verilator itself, dominates the RTL-side time (14--15s of \textasciitilde17s total).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig7_analog_speedup.png}
+\caption{Measured (not estimated) inference speedup. Right panel's annotation states the
+unbatched measurement bug directly rather than hiding it.}
+\label{fig:speedup}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.75\linewidth]{paper_figures/fig7_paper.png}
+\caption{Paper's own Fig.\ 7, for comparison with Fig.~\ref{fig:speedup}: speedup and power
+error of ML-Power vs.\ the commercial flow and RTL+SCOPE, across all three of the paper's SoCs.
+Paper claims 270--350x; our measured speedup (Fig.~\ref{fig:speedup}) is 96--118x, on one much
+smaller design.}
+\end{figure}
+
+% ============================================================
+\section{RECALL Results}
+% ============================================================
+
+16 real configurations (4 binary PicoRV32 microarchitecture parameters:
+\code{BARREL\_SHIFTER}, \code{TWO\_CYCLE\_ALU}, \code{ENABLE\_FAST\_MUL},
+\code{ENABLE\_REGS\_DUALPORT}), every one actually built and simulated on real RTL -- not
+interpolated.
+
+\begin{center}
+\begin{tabular}{@{}rrr@{}}
+\toprule
+K (labeled configs) & RECALL power MAPE & Random (mean of 30 draws) \\
+\midrule
+7  & 7.4\%  & 11.3\% \\
+8  & \textbf{1.2\%}  & 8.3\% \\
+9  & 0.8\%  & 4.1\% \\
+10 & 0.7\%  & 2.4\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\code{muldiv}'s power spans a real 70\% range across the pool (88--151), and RECALL clearly
+beats random sampling, reaching under 1\% error two labels before random does. \code{core}'s
+chosen parameters barely move its power (496--534, a 7.6\% range) -- every strategy including
+random looks good trivially there, so that result is reported as inconclusive by construction,
+not glossed over.
+
+\textbf{Ablation:} diversity-only tracks full RECALL almost exactly in this small,
+16-point, 4-dimensional binary space -- the uncertainty term rarely changes the decision.
+Uncertainty-only is actually a better, smoother strategy early on (K=4--6), converging to the
+same place by K=9. An honest, non-paper-flattering ablation result.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{recall_results_muldiv.png}
+\caption{RECALL vs.\ random sampling, and the diversity/uncertainty acquisition-function
+ablation, both on real measured ground truth for all 16 configurations.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\linewidth]{paper_figures/fig8_paper.png}
+\caption{Paper's own Fig.\ 8: RECALL vs.\ random, box plots over unseen configurations, on the
+paper's two configurable SoCs (126 and 144 configurations). Same shape of result as our
+\code{muldiv} finding above, at much larger configuration-space scale.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.95\linewidth]{paper_figures/fig9_paper.png}
+\caption{Paper's own Fig.\ 9: the acquisition-function ablation (RECALL vs.\ diversity-only,
+uncertainty-only, random, and RECALL*) on both of the paper's configurable SoCs -- the paper's
+counterpart to our own ablation above.}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{recall_paper_comparison.png}
+\caption{RECALL vs.\ the paper's own published label-efficiency numbers. The right panel
+states directly why needing fewer absolute labels (7 vs.\ 10--14) is not a win: our
+configuration space is 8--9x smaller.}
+\end{figure}
+
+% ============================================================
+\section{Paper Tables and Figures: Full Reproduction}
+% ============================================================
+
+Every table in the paper (I--VII) and every reproducible figure, with the paper's numbers next
+to ours. Full detail (per-row sourcing, regenerable commands) lives in
+\code{paper\_reproduction/}; this section is the condensed version for discussion.
+
+\subsection{Table I -- Design(s) Evaluated}
+Paper: three SoCs (Shakti C-class, Rocket+Gemmini, ARM SSE-300+EthosU55). Ours: one design,
+PicoRV32 -- we never built or had access to the paper's actual target hardware. Stated
+directly rather than padded with invented rows.
+
+\subsection{Table II -- Benchmark Sets}
+Paper: ISA tests / NPU testbenches for training, application workloads for test. Ours: 14
+hand-written microbenchmarks for training (grown from 6, specifically to cover gaps found by
+leave-one-out evaluation), 2 held out for test, never touched by any component's training.
+
+\subsection{Table III -- Hyperparameters}
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Parameter & Paper & Ours \\
+\midrule
+PACE embedding/hidden/layers & 128/512/6 & 32/96/2 \\
+PACE window size $N_w$ & 10 & 10 (matched exactly) \\
+PACE optimizer & Adam & AdamW (added weight decay) \\
+SCOPE MCP $\gamma$ & 3.0 & 3.0 (matched exactly) \\
+RECALL GP kernel & RBF & RBF + WhiteKernel \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Table IV -- Proxy Counts}
+Paper (Shakti C-class, Table V's SCOPE row): 123 proxies. Ours: 22 (sum convention, matching
+the paper's own per-block counting) / 15 (deduplicated distinct signals).
+
+\subsection{Table V -- Block-Ordering Ablation}
+Reproduced directly in Section 5 above (our own run, not estimated).
+
+\subsection{Table VI -- PACE Activity Accuracy}
+Paper: 9 rows across two SoCs, mean 84.7\%, range 78.2--89.3\%. Ours: \code{core} 79.95\%
+(real), \code{muldiv} 94.52\% (invalid -- see Section 6.2). Our \code{core} number lands
+almost exactly on the paper's own Rocket+Gemmini ``Core'' row (78.21\%).
+
+\subsection{Table VII -- RECALL Configuration Space}
+Paper: 126 (Rocket+Gemmini) / 144 (Shakti C-class) configurations. Ours: 16 (4 binary
+PicoRV32 parameters), all built and simulated on real RTL.
+
+\subsection{Figures 1--9}
+The paper's own Figs.\ 1--9 are now reproduced as images directly inline, next to our own
+equivalent plots, rather than only described here -- see Section~4 for Figs.\ 1--4
+(architecture), Section~5 for Fig.\ 5, Section~6 for Fig.\ 6, Section~7 for Fig.\ 7, and
+Section~8 for Figs.\ 8--9. This table is the condensed index.
+
+\begin{center}
+\small
+\begin{tabular}{@{}p{1.3cm}p{5.8cm}p{6.5cm}@{}}
+\toprule
+Paper figure & What it shows & Our reproduction \\
+\midrule
+Fig.\ 1 & ML-Power architecture, speedup, training flow & Section~4 (architecture only -- not a numeric result) \\
+Fig.\ 2 & SCOPE methodology diagram & Section~4 (architecture only) \\
+Fig.\ 3 & PACE LSTM seq2seq diagram & Section~4 (architecture only) \\
+Fig.\ 4 & RECALL active-learning acquisition diagram & Section~4 (architecture only) \\
+Fig.\ 5 & SCOPE vs.\ DEEP/APOLLO*, accuracy vs.\ training time & Not reproduced numerically -- no DEEP/APOLLO* implementation; paper's figure shown in Section~5 for scale reference \\
+Fig.\ 6 & PACE qualitative results (4 panels) & \code{fig6\_analog\_pace\_core.png} (Section 6), paper's own shown alongside it \\
+Fig.\ 7 & ML-Power speedup \& accuracy vs.\ commercial flow & \code{fig7\_analog\_speedup.png} (Section 7), measured not estimated; paper's own shown alongside it \\
+Fig.\ 8 & RECALL error vs.\ K & \code{recall\_results\_muldiv.png} left panel (Section 8), paper's own shown alongside it \\
+Fig.\ 9 & RECALL acquisition ablation & \code{recall\_results\_muldiv.png} right panel (Section 8), paper's own shown alongside it \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ============================================================
+\section{Methodology Notes: How Results Were Made Trustworthy}
+% ============================================================
+
+These are process decisions that materially change how much the numbers above can be
+trusted -- worth stating explicitly, since they are the difference between a number and an
+honest number.
+
+\begin{itemize}
+  \item \textbf{A real alignment bug was found and fixed.} The original pipeline counted
+        PicoRV32's squashed speculative fetches (PC+4, fetched before a taken branch resolves,
+        then discarded) as real instructions, inflating the RTL-vs-Spike cycle count by
+        4--16\% depending on how loop-heavy the benchmark was. Fixed by watching PicoRV32's own
+        \code{launch\_next\_insn} signal instead -- verified exact parity with Spike's
+        instruction count on all 12 benchmarks tested.
+  \item \textbf{Validation-set noise is large and was measured, not assumed.} Adjacent training
+        epochs can swing held-out length MAPE by 10+ points. Two different attempted fixes
+        (trailing-window smoothing, a counts-only length head) were tried, measured, and
+        reverted when they didn't hold up -- the attempts are documented, not erased.
+  \item \textbf{Leave-one-program-out evaluation} (16 programs, \code{core}, length-only
+        linear predictors) was built specifically because the 2-program held-out test set was
+        shown to be optimistic: the error on an unseen program averages 10--25\% depending on
+        the predictor, not the 15--20\% the 2-program test alone suggested.
+  \item \textbf{Two experiments were tried, measured, and found not to help} -- and reported
+        that way rather than omitted:
+        \begin{itemize}
+          \item \textbf{Attention mechanism} (Section 10): a scoped addition (decoder attends
+                over all encoder states, not a full Transformer), motivated directly by the
+                paper's own Sec.\ V future-work suggestion. Result: worse on both length
+                (19.28\% vs.\ 16.22\%) and activity (76.83\% vs.\ 79.95\%) -- it overfits
+                faster than the plain LSTM at this data scale (best checkpoint at epoch 3 of
+                18). Weights deleted; the attempt and its explanation are kept.
+          \item \textbf{More training data} (14 vs.\ 10 programs, proper validation protocol):
+                made \code{core} worse (25.56\% vs.\ 16.22\% head MAPE), traced to an unlucky
+                validation split dominated by one unusual program (\code{calltree}). Not
+                resolved; reported as an open question, not a settled negative.
+        \end{itemize}
+\end{itemize}
+
+% ============================================================
+\section{Attention / Transformer Investigation (Raised in Discussion)}
+% ============================================================
+
+The paper's own Limitations and Future Work (Sec.\ V) lists ``transformer-based architectures
+for PACE to better capture long-range dependencies in complex blocks'' as an unexplored
+direction. This was tested directly rather than left as speculation.
+
+\textbf{What was built:} not a full Transformer. The diagnosed failure (Section 6.3: PACE
+under-predicts long windows even on training data) has the signature of a fixed-size
+bottleneck -- the LSTM encoder compresses the whole window into one context vector, used once
+by the decoder. Standard (Luong-style) attention lets the decoder look back at every encoder
+timestep instead. Implemented as an opt-in flag so existing checkpoints still load unchanged;
+added only 27,744 parameters (11\% over the 250,377-parameter baseline) -- deliberately small.
+
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & Without attention & With attention \\
+\midrule
+Head length MAPE (held-out) & 16.22\% & 19.28\% (worse) \\
+Activity accuracy (held-out) & 79.95\% & 76.83\% (worse) \\
+Best epoch & -- & 3 of 18 (train loss 1.56, barely trained) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Conclusion:} attention is the right idea for the diagnosed bottleneck, but our
+training set (\textasciitilde3,249 windows per block) is too small for it to pay off --
+exactly the risk predicted before building it. The paper could consider a transformer because
+it trains on the full RISC-V ISA test and benchmark suites; our 14 hand-written microbenchmarks
+are a much smaller scale. This is a settled, specific, defensible answer for discussion, not
+an open question.
+
+% ============================================================
+\section{Our Own Contributions (Not in the Paper)}
+% ============================================================
+
+\begin{itemize}
+  \item \textbf{Decode-time STOP prior:} injects the binned length distribution directly into
+        the STOP logit during autoregressive decoding, biasing the model away from stopping
+        too early or too late. Single largest lever on the STOP-decode length metric (e.g.\
+        \code{core}: 45.0\%$\to$26.7\% at $\gamma{=}4$ in one experiment).
+  \item \textbf{Length-weighted binned classification loss,} replacing a direct log-length
+        regression after that regression was found to memorize (3\% train vs.\ 33\% test
+        MAPE).
+  \item \textbf{Token-count length head} (bag-of-tokens features, later standardized): the
+        single biggest fix for the long-window under-prediction problem.
+  \item \textbf{The \code{launch\_next\_insn} alignment fix} (Section 9).
+  \item \textbf{Leave-one-program-out evaluation methodology}, not present in the paper's own
+        evaluation, built because the 2-program test set was shown to be too small to trust
+        alone.
+  \item \textbf{The Integration chain itself} -- the paper reports PACE and SCOPE accuracy
+        separately; chaining them and measuring the composition is this project's own
+        addition.
+\end{itemize}
+
+% ============================================================
+\section{Anticipated Questions and Answers}
+% ============================================================
+
+\begin{description}
+  \item[``Why PicoRV32 and not the paper's real target?''] It is open, small, and has a
+        genuine (not artificial) multiply/divide block split, within reach of free tools. The
+        paper's targets need commercial toolchains and licensed IP.
+  \item[``Your \code{muldiv} activity accuracy is 94.5\% -- doesn't that beat the paper?''] No
+        -- see Section 6.2. It is below a trivial all-zero baseline on the same held-out data.
+        This is the most important correction in the whole project, not a result to lead with.
+  \item[``Why is your length MAPE so much worse than the paper's 1.7\%?''] Diagnosed directly:
+        error concentrates on long windows (80+ cycles), the model under-predicts them even on
+        training data (ruling out memorization), and a linear model on token counts does
+        nearly as well as the LSTM -- meaning the bottleneck is architectural/data-scale, not
+        a lack of signal in the input.
+  \item[``Did you try a transformer?''] Yes -- Section 10. A scoped attention addition, not a
+        full rewrite. It made results worse, and the reason (overfitting at this data scale,
+        best checkpoint at epoch 3 of 18) is understood and documented.
+  \item[``Does more training data fix PACE?''] Tested directly, result inconclusive: it made
+        \code{core} worse, most likely because of an unlucky validation split (Section 9),
+        not because more data is inherently harmful. Open question, honestly labeled as such.
+  \item[``What's your biggest unresolved gap?''] PACE's length prediction on long windows,
+        which is also the dominant source of the Integration power-MAPE gap (10.27\% vs.\ the
+        paper's under 7\%).
+  \item[``What would you do with more time?''] (1) Activity-level (not length-level) blending
+        with a linear baseline, since a length-level blend was tried and found not to transfer
+        to the power metric that matters. (2) \code{muldiv}'s activity model specifically,
+        since it currently loses to a trivial baseline. (3) RECALL's full per-cycle unified
+        model, replacing the current scalar-per-config stand-in.
+  \item[``Is any of this fabricated or estimated?''] No. Every number in this report traces to
+        a script and a result file (see \code{paper\_reproduction/README.md} for the exact
+        regenerating command for each one). Where we don't have data (the paper's real
+        hardware, DEEP/APOLLO* baselines), that is stated directly rather than filled in.
+\end{description}
+
+% ============================================================
+\section{Conclusion and Future Work}
+% ============================================================
+
+All three named components of ML-Power, plus the Integration chain that ties them together,
+have working, measured pilot implementations on real RTL and real data. None reaches the
+paper's reported accuracy yet, and the paper's real target hardware was never used -- both
+stated plainly throughout rather than implied away. The project's main strength is process:
+every surprising number was checked against a baseline or an ablation before being reported,
+and two results that didn't survive that check (\code{muldiv} activity accuracy, the
+length-blend's effect on Integration) are documented as corrections rather than quietly
+dropped.
+
+\textbf{Concrete next steps, in priority order:}
+\begin{enumerate}
+  \item Fix or better explain the validation-split sensitivity that made the 14-program
+        experiment inconclusive (Section 9), since it blocks a clean read on whether more
+        data helps at all.
+  \item Investigate activity-level (not length-level) corrections to PACE's output, since a
+        length-level fix was shown not to transfer to the power metric that matters
+        (Section 7).
+  \item Extend Integration to combine RECALL with PACE/SCOPE -- predicting power for an
+        \emph{unseen configuration} from an instruction trace alone, the paper's full claim,
+        not yet attempted here.
+  \item Port the pipeline to a real privileged-ISA core (the paper's own next target would be
+        Shakti C-class) to test whether these findings hold at a larger, more realistic scale.
+\end{enumerate}
+
+\end{document}

@@ -1,0 +1,61 @@
+{
+  "labels_root": "data/labels_liberty",
+  "train_benchmarks": [
+    "arith",
+    "branchy",
+    "memstride",
+    "callheavy",
+    "smoke",
+    "divheavy"
+  ],
+  "test_benchmarks": [
+    "bitops",
+    "muldiv_mix"
+  ],
+  "training_order": [
+    "muldiv",
+    "core"
+  ],
+  "results": {
+    "muldiv": {
+      "alpha": 0.008539366626096894,
+      "n_proxies": 9,
+      "own_proxies": [
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs1[2]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs1[3]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs2[27]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.rs2[30]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.next_rs1[1]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.next_rs1[2]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.next_rs2[28]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.next_rs2[31]",
+        "muldiv::top.cpu.genblk1.pcpi_mul.mul_counter[0]__temporal"
+      ],
+      "reused_proxies": [],
+      "train_r2": 0.41557158047607756,
+      "train_mape": 8.844332992634676,
+      "test_r2": 0.1190738268057352,
+      "test_mape": 7.330004360170374
+    },
+    "core": {
+      "alpha": 0.020853814759347056,
+      "n_proxies": 9,
+      "own_proxies": [
+        "core::top.cpu.mem_valid",
+        "core::top.cpu.dbg_mem_valid",
+        "core::top.cpu.mem_xfer",
+        "core::top.cpu.last_mem_valid",
+        "core::top.cpu.decoder_trigger",
+        "core::top.cpu.decoder_trigger_q",
+        "core::top.cpu.launch_next_insn",
+        "core::top.cpu.count_cycle[0]__temporal",
+        "core::top.cpu.mem_xfer__temporal"
+      ],
+      "reused_proxies": [],
+      "train_r2": 0.6565244660505265,
+      "train_mape": 4.80483698040301,
+      "test_r2": 0.7925836080819528,
+      "test_mape": 3.5830142932990623
+    }
+  }
+}

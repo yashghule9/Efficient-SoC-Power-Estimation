@@ -9,19 +9,28 @@ feature SCOPE trained on is a fixed transform of it, not a separate
 physical quantity PACE needs to predict twice).
 
 Windowing (paper Sec. III-B.1, Nw=10 transactions/window): transactions
-[i*Nw, (i+1)*Nw) of the Spike trace map to RTL cycles
-[fetch_cycle(i*Nw), fetch_cycle((i+1)*Nw)) via scripts/extract_insn_boundaries.py's
-per-instruction fetch-cycle index -- positional correspondence (k-th
-Spike instruction <-> k-th RTL fetch), which carries a small, documented
-drift (RTL fetch count runs a few percent ahead of Spike's instruction
-count, most likely PicoRV32 refetching around multi-cycle PCPI ops; see
-the PACE foundations commit). Untouched for this pilot -- noted as a
-place to tighten later, not blocking.
+[i*stride, i*stride+Nw) of the Spike trace map to RTL cycles
+[fetch_cycle(i*stride), fetch_cycle(i*stride+Nw)) via
+scripts/extract_insn_boundaries.py's per-instruction issue-cycle index --
+positional correspondence (k-th Spike instruction <-> k-th RTL issued
+instruction). This used to carry a small but real drift (RTL count ran a
+few percent ahead of Spike's, worst on loop-heavy benchmarks) traced to
+extract_insn_boundaries.py counting PicoRV32's squashed speculative
+fetches after taken branches as real instructions; fixed there (now
+watches `launch_next_insn`, verified exact parity with Spike's count).
+
+--stride (default Nw, i.e. non-overlapping) controls window density.
+stride < Nw gives overlapping windows -- more (correlated) examples for
+the STOP-bit/sequence-length prediction task without new RTL simulation,
+at the cost of adjacent windows sharing most of their content. Because
+of that overlap, train/val splitting must never be done per-window (a
+val window and a near-duplicate train window would leak) -- see
+train_pace.py's val split, which holds out whole benchmarks instead.
 
 Usage:
     python3 scripts/build_pace_dataset.py --benchmarks arith branchy ... \
         --block core --scope-results data/scope_results/pilot_run_labels_liberty.json \
-        --out data/pace/core
+        --out data/pace/core --stride 5
 """
 import argparse
 import json
@@ -56,7 +65,7 @@ def resolve_target_columns(block, scope_results_path, feature_columns):
     return bases, [col_index[b] for b in bases]
 
 
-def build_examples(bench, block, root, target_bases, target_cols):
+def build_examples(bench, block, root, target_bases, target_cols, stride):
     spike_words = load_spike_trace(os.path.join(root, f"build/spike/{bench}/spike_trace.txt"))
     fetch_cycles = np.load(os.path.join(root, f"data/features/{bench}/insn_cycles.npy"))
     X = sparse.load_npz(os.path.join(root, f"data/features/{bench}/{block}.npz"))
@@ -66,7 +75,7 @@ def build_examples(bench, block, root, target_bases, target_cols):
     n = min(len(spike_words), len(fetch_cycles))
     examples = []
 
-    for start in range(0, n - 1, NW):
+    for start in range(0, n - 1, stride):
         end = min(start + NW, n)
         if end - start < 2:
             break
@@ -97,6 +106,9 @@ def main():
     ap.add_argument("--block", required=True)
     ap.add_argument("--scope-results", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--stride", type=int, default=NW,
+                     help="cycle stride between window starts, in transactions; "
+                          "default NW (non-overlapping); < NW gives overlapping windows")
     args = ap.parse_args()
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -108,7 +120,7 @@ def main():
 
     all_examples = []
     for bench in args.benchmarks:
-        ex = build_examples(bench, args.block, root, target_bases, target_cols)
+        ex = build_examples(bench, args.block, root, target_bases, target_cols, args.stride)
         print(f"  {bench}: {len(ex)} windows")
         all_examples.extend(ex)
 
@@ -118,7 +130,7 @@ def main():
     with open(os.path.join(args.out, "examples.pkl"), "wb") as f:
         pickle.dump(all_examples, f)
     with open(os.path.join(args.out, "meta.json"), "w") as f:
-        json.dump({"block": args.block, "target_bases": target_bases, "nw": NW,
+        json.dump({"block": args.block, "target_bases": target_bases, "nw": NW, "stride": args.stride,
                     "n_examples": len(all_examples), "benchmarks": args.benchmarks}, f, indent=2)
 
     print(f"wrote {len(all_examples)} total windows -> {args.out}")

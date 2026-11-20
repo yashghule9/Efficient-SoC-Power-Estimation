@@ -1,0 +1,8 @@
+{
+  "bench": "muldiv_mix",
+  "rtl_sim_s": 1.5710890293121338,
+  "feature_extract_s": 15.201721668243408,
+  "scope_eval_s": 0.009427070617675781,
+  "rtl_total_s": 16.782237768173218,
+  "n_cycles": 32101
+}

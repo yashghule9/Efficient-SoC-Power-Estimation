@@ -1,0 +1,8 @@
+{
+  "bench": "bitops",
+  "rtl_sim_s": 2.4814956188201904,
+  "feature_extract_s": 14.378610372543335,
+  "scope_eval_s": 0.00930023193359375,
+  "rtl_total_s": 16.86940622329712,
+  "n_cycles": 22061
+}

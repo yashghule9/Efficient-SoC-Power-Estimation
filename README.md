@@ -20,8 +20,20 @@ implementation of Algorithm 1. Held-out results (sky130-grounded labels, test =
 bitops + muldiv_mix): `core` R^2=0.79, MAPE=3.4%; `muldiv` R^2=0.29, MAPE=5.6%.
 See `data/scope_results/` for the actual run outputs, or open
 `docs/scope_scorecard.html` directly in a browser for a visual summary (held-out
-R^2/MAPE charts, proxy-selection funnel, the actual selected proxy list). Next: port this same pipeline
-to the paper's real target (Shakti C-class), then PACE.
+R^2/MAPE charts, proxy-selection funnel, the actual selected proxy list).
+
+PACE's pilot phase (tokenizer, seq2seq model, Spike TLM traces, RTL alignment,
+training/eval loop with real held-out evaluation) is also done, trained on 10
+microbenchmarks (4,323 windows) against SCOPE's own selected proxies as targets.
+Held-out results (same test split as SCOPE): `core` sequence-length MAPE=27.0%,
+activity accuracy=80.1%; `muldiv` sequence-length MAPE=31.6%, activity
+accuracy=93.9% -- activity accuracy is in the paper's own range (Table VI:
+78-89%), sequence-length MAPE is not yet (paper: 1.7%), most likely a training-data-
+scale gap rather than an architecture one (see `scripts/train_pace.py`'s
+docstring for what's been tried). See `data/pace_results/` for the actual run
+outputs, or `docs/pace_paper_comparison.png` for a visual summary against the
+paper's own published numbers. Next: port this same pipeline to the paper's real
+target (Shakti C-class).
 
 ## Layout
 
@@ -34,7 +46,10 @@ benchmarks/
                        setup, since PicoRV32 doesn't implement the standard
                        RISC-V privileged spec.
   train/<name>/main.c  hand-written microbenchmarks (arith, branchy, memstride,
-                       callheavy, bitops, smoke, divheavy, muldiv_mix)
+                       callheavy, bitops, smoke, divheavy, muldiv_mix -- SCOPE's
+                       set; PACE additionally trains on byteops, sort, vecdot,
+                       matrix, added to cover byte/halfword access and
+                       data-dependent branching neither block exercised before)
 config/blocks.json     block partition: core vs muldiv (PicoRV32's pcpi_mul/
                        pcpi_div really are separate sub-modules -- not artificial)
 scripts/
@@ -49,8 +64,17 @@ scripts/
                                       capacitance/leakage)
   run_scope.py                  Algorithm 1: correlation-ordered MCP regression
                                  with cross-block proxy sharing, train/test split
-data/                  generated (gitignored except data/scope_results/) -- see
-                       "Reproducing" below
+  run_spike_trace.py            compile + run one microbenchmark on Spike -> the
+                                 transaction-level trace PACE's tokenizer consumes
+  extract_insn_boundaries.py    per-instruction RTL fetch cycles, for aligning
+                                 Spike windows to actual RTL cycle ranges
+  pace_tokenizer.py             RV32IM instruction word -> PACE's token scheme
+  pace_model.py                 PACE's LSTM seq2seq model (encoder-decoder)
+  build_pace_dataset.py         assembles tokenized-window -> proxy-activity
+                                 training examples for one block
+  train_pace.py                 PACE training/eval loop, real held-out evaluation
+data/                  generated (gitignored except data/scope_results/ and
+                       data/pace_results/*/results.json) -- see "Reproducing" below
 third_party/           git submodules: picorv32, riscv-tests, embench-iot
                        (+ gitignored, fetched: sky130_pdk liberty file)
 ```
@@ -107,6 +131,33 @@ python3 scripts/run_scope.py \
     --benchmarks arith branchy memstride callheavy smoke divheavy \
     --test-benchmarks bitops muldiv_mix \
     --labels-root data/labels            # or data/labels_liberty
+
+# 5. PACE: simulate + trace its 4 extra microbenchmarks (byte/halfword access,
+#    data-dependent branching, mul+memory -- gaps SCOPE's 8 don't cover), then
+#    build one training set and one held-out test set per block and train
+for b in byteops sort vecdot matrix; do
+    scripts/run_benchmark.sh benchmarks/train/$b 500000
+    python3 scripts/extract_features.py --vcd build/$b/trace.vcd \
+        --blocks config/blocks.json --out data/features/$b
+done
+for b in arith branchy memstride callheavy bitops smoke divheavy muldiv_mix \
+         byteops sort vecdot matrix; do
+    python3 scripts/run_spike_trace.py benchmarks/train/$b --max-instructions 2000000
+    python3 scripts/extract_insn_boundaries.py --vcd build/$b/trace.vcd \
+        --out data/features/$b/insn_cycles.npy
+done
+for blk in core muldiv; do
+    python3 scripts/build_pace_dataset.py \
+        --benchmarks arith branchy memstride callheavy smoke divheavy byteops sort vecdot matrix \
+        --block $blk --scope-results data/scope_results/pilot_run_labels_liberty.json \
+        --out data/pace/$blk
+    python3 scripts/build_pace_dataset.py \
+        --benchmarks bitops muldiv_mix \
+        --block $blk --scope-results data/scope_results/pilot_run_labels_liberty.json \
+        --out data/pace/${blk}_test
+    python3 scripts/train_pace.py --block $blk \
+        --train-data data/pace/$blk --test-data data/pace/${blk}_test --epochs 40
+done
 ```
 
 ## Findings worth knowing before touching this

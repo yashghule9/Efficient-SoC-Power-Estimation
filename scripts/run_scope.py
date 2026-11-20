@@ -89,6 +89,10 @@ def main():
     ap.add_argument("--blocks-config", default="config/blocks.json")
     ap.add_argument("--features-root", default="data/features")
     ap.add_argument("--labels-root", default="data/labels")
+    ap.add_argument("--order-override", nargs="+", default=None,
+                     help="force the block training order (ablation; must list exactly the configured blocks)")
+    ap.add_argument("--out-suffix", default="",
+                     help="suffix for the output filename, so an ablation run doesn't overwrite the main result")
     args = ap.parse_args()
 
     overlap = set(args.benchmarks) & set(args.test_benchmarks)
@@ -126,7 +130,13 @@ def main():
         print(" ", bi, " ".join(f"{corr[i, j]:+.3f}" for j in range(len(block_names))))
     corr_sum = np.abs(corr).sum(axis=1) - 1.0  # exclude self-correlation
     order = [block_names[i] for i in np.argsort(-corr_sum)]
-    print(f"\ntraining order (decreasing correlation magnitude): {order}")
+    if args.order_override:
+        assert sorted(args.order_override) == sorted(block_names), \
+            f"--order-override must list exactly the blocks {block_names}"
+        order = args.order_override
+        print(f"\ntraining order OVERRIDDEN (ablation, not correlation-chosen): {order}")
+    else:
+        print(f"\ntraining order (decreasing correlation magnitude): {order}")
 
     def fit_metrics(coef, intercept, X_aug, y):
         pred = X_aug.dot(coef) + intercept
@@ -197,8 +207,20 @@ def main():
             "test_r2": test_r2, "test_mape": test_mape,
         }
 
+        # Persist the fitted model itself (coefficients + intercept +
+        # selected feature names, in matching order) -- the results JSON
+        # only ever saved proxy names and accuracy metrics, not something
+        # that can be applied to new activity data (e.g. PACE's predicted
+        # activity, for an end-to-end PACE->SCOPE inference check).
+        model_dir = "data/scope_results"
+        os.makedirs(model_dir, exist_ok=True)
+        model_path = os.path.join(model_dir, f"model_{os.path.basename(args.labels_root)}{args.out_suffix}_{block}.npz")
+        np.savez(model_path, feature_names=np.array(selected_names, dtype=object),
+                 coef=coef[selected_idx], intercept=est.intercept_)
+        print(f"  wrote {model_path}")
+
     os.makedirs("data/scope_results", exist_ok=True)
-    out_path = f"data/scope_results/pilot_run_{os.path.basename(args.labels_root)}.json"
+    out_path = f"data/scope_results/pilot_run_{os.path.basename(args.labels_root)}{args.out_suffix}.json"
     with open(out_path, "w") as f:
         json.dump({
             "labels_root": args.labels_root,
